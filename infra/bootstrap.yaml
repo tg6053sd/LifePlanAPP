@@ -1,0 +1,99 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  わが家の予算 - 初回だけ作る土台。GitHub Actions が AWS にデプロイするための権限（OIDC、鍵の保存は不要）と、
+  月500円の予算アラート（AWS Budgets）を作る。
+
+Parameters:
+  GitHubRepo:
+    Type: String
+    Default: tg6053sd/LifePlanAPP
+    Description: デプロイを許可する GitHub リポジトリ（オーナー/名前）
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: 予算アラートを受け取るメールアドレス（すでにBudgetsを設定済みなら空のまま）
+  MonthlyLimitUSD:
+    Type: Number
+    Default: 3
+    Description: 月の上限（米ドル）。3ドル ≒ 450〜500円
+  CreateOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: すでにGitHubのOIDCプロバイダーがアカウントにあるなら false
+
+Conditions:
+  WantBudget: !Not [!Equals [!Ref AlertEmail, ""]]
+  WantOidc: !Equals [!Ref CreateOidcProvider, "true"]
+
+Resources:
+  GitHubOidc:
+    Type: AWS::IAM::OIDCProvider
+    Condition: WantOidc
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      ThumbprintList: [6938fd4d98bab03faadb97b34396831e3780aea1]
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: kakeibo-github-deploy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                # main ブランチからのデプロイだけを許可
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepo}:ref:refs/heads/main
+      Policies:
+        - PolicyName: deploy-kakeibo
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: cloudformation:*
+                Resource:
+                  - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/kakeibo-app/*
+                  - !Sub arn:aws:cloudformation:${AWS::Region}:aws:transform/*
+              - Effect: Allow
+                Action: [cloudformation:ValidateTemplate, cloudformation:GetTemplateSummary]
+                Resource: "*"
+              - Effect: Allow
+                Action: [lambda:*]
+                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:kakeibo-*
+              - Effect: Allow
+                Action: [dynamodb:*]
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/kakeibo-*
+              - Effect: Allow
+                Action: [logs:*]
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/kakeibo-*
+              - Effect: Allow
+                Action: [iam:GetRole, iam:CreateRole, iam:DeleteRole, iam:PassRole, iam:PutRolePolicy, iam:DeleteRolePolicy, iam:GetRolePolicy, iam:AttachRolePolicy, iam:DetachRolePolicy, iam:TagRole, iam:UntagRole, iam:UpdateAssumeRolePolicy]
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/kakeibo-app-*
+
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Condition: WantBudget
+    Properties:
+      Budget:
+        BudgetName: kakeibo-monthly-limit
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref MonthlyLimitUSD, Unit: USD }
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+
+Outputs:
+  DeployRoleArn:
+    Description: これを GitHub の Secrets「AWS_ROLE_ARN」に貼る
+    Value: !GetAtt DeployRole.Arn

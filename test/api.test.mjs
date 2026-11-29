@@ -1,0 +1,67 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+process.env.APP_PASSCODE = "aikotoba";
+delete process.env.TABLE_NAME;
+const { handler } = await import("../src/server/index.mjs");
+
+const call = async (method, path, { body, token, q } = {}) => {
+  const r = await handler({
+    rawPath: path,
+    queryStringParameters: q,
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+    requestContext: { http: { method } },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return { status: r.statusCode, data: r.headers["content-type"].includes("json") ? JSON.parse(r.body) : r.body };
+};
+const login = async (member) => (await call("POST", "/api/login", { body: { member, passcode: "aikotoba" } })).data.token;
+
+test("画面のファイルを返す", async () => {
+  const r = await call("GET", "/");
+  assert.equal(r.status, 200);
+  assert.ok(Buffer.from(r.data, "base64").toString().includes("わが家の予算"));
+});
+
+test("合言葉が違うとログインできない", async () => {
+  assert.equal((await call("POST", "/api/login", { body: { member: "wife", passcode: "x" } })).status, 401);
+  assert.equal((await call("GET", "/api/month", { token: "bad.token" })).status, 401);
+});
+
+test("12月の予算は初期値（生活費49.7万・固定費40.3万）で始まる", async () => {
+  const t = await login("wife");
+  const { data } = await call("GET", "/api/month", { token: t, q: { m: "2026-12" } });
+  const sum = (g) => data.budget.categories.filter((c) => c.group === g).reduce((a, c) => a + c.budget, 0);
+  assert.equal(sum("living"), 497000);
+  assert.equal(sum("fixed"), 403000);
+});
+
+test("支出の追加・一覧・削除", async () => {
+  const t = await login("wife");
+  const add = await call("POST", "/api/expenses", { token: t, body: { amount: 1280, categoryId: "food", memo: "スーパー", date: "2026-12-03" } });
+  assert.equal(add.status, 201);
+  assert.equal(add.data.month, "2026-12");
+  let m = await call("GET", "/api/month", { token: t, q: { m: "2026-12" } });
+  assert.equal(m.data.expenses.length, 1);
+  assert.equal(m.data.expenses[0].by, "wife");
+  assert.equal((await call("DELETE", `/api/expenses/${add.data.expense.id}`, { token: t, q: { m: "2026-12" } })).status, 200);
+  m = await call("GET", "/api/month", { token: t, q: { m: "2026-12" } });
+  assert.equal(m.data.expenses.length, 0);
+});
+
+test("不正な入力は断る", async () => {
+  const t = await login("wife");
+  assert.equal((await call("POST", "/api/expenses", { token: t, body: { amount: 0, categoryId: "food" } })).status, 400);
+  assert.equal((await call("POST", "/api/expenses", { token: t, body: { amount: 100, categoryId: "nope" } })).status, 400);
+});
+
+test("予算の変更はサカイさんだけ。翌月は前月の予算をコピー", async () => {
+  const wife = await login("wife");
+  const me = await login("husband");
+  const { data } = await call("GET", "/api/month", { token: me, q: { m: "2027-01" } });
+  const categories = data.budget.categories.map((c) => (c.id === "food" ? { ...c, budget: 90000 } : c));
+  assert.equal((await call("PUT", "/api/budget", { token: wife, body: { month: "2027-01", categories } })).status, 403);
+  assert.equal((await call("PUT", "/api/budget", { token: me, body: { month: "2027-01", categories } })).status, 200);
+  const feb = await call("GET", "/api/month", { token: wife, q: { m: "2027-02" } });
+  assert.equal(feb.data.budget.categories.find((c) => c.id === "food").budget, 90000);
+});

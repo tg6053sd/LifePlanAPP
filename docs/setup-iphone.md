@@ -16,9 +16,10 @@ AWSの画面は「東京（ap-northeast-1）」リージョンで操作してく
 
 ## 2. 土台（デプロイ用の権限と予算アラート）を作る
 
-1. Safariで次のURLを開く:
-   `https://raw.githubusercontent.com/tg6053sd/LifePlanAPP/main/infra/bootstrap.yaml`
-2. 共有ボタン →「"ファイル"に保存」→「このiPhone内」などに保存
+1. Safariで GitHub にログインした状態で次のページを開く:
+   `https://github.com/tg6053sd/LifePlanAPP/blob/main/infra/bootstrap.yaml`
+   （PRをマージする前は `main` を `claude/project-thread-p1zlkz` に読み替え）
+2. ファイル右上の「…」または ⬇（Download raw file）を押し、「ダウンロード」で保存（「ファイル」アプリの「ダウンロード」フォルダに入ります）
 3. AWSコンソールで「CloudFormation」を検索して開く →「スタックの作成」→「新しいリソースを使用（標準）」
 4. 「テンプレートファイルのアップロード」→「ファイルを選択」で、保存した `bootstrap.yaml` を選ぶ →「次へ」
 5. スタック名: `kakeibo-bootstrap`

@@ -1,0 +1,102 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  わが家の予算 - 本体。Lambda関数URL（画面とAPI）＋ DynamoDB 1テーブル。
+  API Gateway・S3・CloudFront を使わず、Lambda と DynamoDB の常時無料枠に収まる構成。
+
+Parameters:
+  Passcode:
+    Type: String
+    NoEcho: true
+    MinLength: 6
+    Description: 夫婦で共有するログインの合言葉（6文字以上）
+
+Resources:
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: kakeibo-data
+      AttributeDefinitions:
+        - { AttributeName: PK, AttributeType: S }
+        - { AttributeName: SK, AttributeType: S }
+      KeySchema:
+        - { AttributeName: PK, KeyType: HASH }
+        - { AttributeName: SK, KeyType: RANGE }
+      # 常時無料枠（読み書き各25ユニット）に収まる「プロビジョンド」で小さく確保する
+      BillingMode: PROVISIONED
+      ProvisionedThroughput: { ReadCapacityUnits: 5, WriteCapacityUnits: 5 }
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/kakeibo-app
+      RetentionInDays: 14
+
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: kakeibo-app-function
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }
+      Policies:
+        - PolicyName: app
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:Query, dynamodb:UpdateItem]
+                Resource: !GetAtt Table.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub ${LogGroup.Arn}
+
+  Function:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: kakeibo-app
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      Handler: server/index.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt FunctionRole.Arn
+      LoggingConfig: { LogGroup: !Ref LogGroup }
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref Table
+          APP_PASSCODE: !Ref Passcode
+      Code:
+        # 本物のコードはデプロイ時に GitHub Actions が上書きする
+        ZipFile: |
+          exports.handler = async () => ({ statusCode: 503, body: "deploying..." });
+
+  FunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !Ref Function
+      AuthType: NONE
+
+  # 関数URLを公開するには2つの許可が必要（2025年10月以降）。アプリ側は合言葉で守る
+  UrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Function
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  UrlInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Function
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  AppUrl:
+    Description: アプリのURL（iPhoneのSafariで開いて「ホーム画面に追加」）
+    Value: !GetAtt FunctionUrl.FunctionUrl

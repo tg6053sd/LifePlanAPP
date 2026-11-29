@@ -1,0 +1,159 @@
+// Lambda 関数URL 1つで、画面（PWA）と API の両方を返す。
+// API Gateway・S3・CloudFront を使わないので、AWS の「常時無料枠」だけで動く構成。
+import { readFileSync, readdirSync } from "node:fs";
+import { createStore } from "./store.mjs";
+import { DEFAULT_CATEGORIES, MEMBERS } from "./defaults.mjs";
+import { checkPasscode, issueToken, verifyToken } from "./auth.mjs";
+
+const store = createStore();
+
+// ---- 画面のファイル（起動時に一度だけ読み込む） ----
+const WEB_DIR = new URL("../web/", import.meta.url);
+const TYPES = {
+  html: "text/html; charset=utf-8",
+  js: "text/javascript; charset=utf-8",
+  css: "text/css; charset=utf-8",
+  webmanifest: "application/manifest+json",
+  png: "image/png",
+  svg: "image/svg+xml",
+};
+const STATIC = Object.fromEntries(
+  readdirSync(WEB_DIR).map((f) => [`/${f}`, { body: readFileSync(new URL(f, WEB_DIR)), type: TYPES[f.split(".").pop()] }])
+);
+
+export async function handler(event) {
+  try {
+    return await route(event);
+  } catch (err) {
+    if (err instanceof HttpError) return json(err.status, { error: err.message });
+    console.error(err);
+    return json(500, { error: "サーバーでエラーが起きました" });
+  }
+}
+
+async function route(event) {
+  const method = event.requestContext?.http?.method ?? "GET";
+  const path = event.rawPath ?? "/";
+  const q = event.queryStringParameters ?? {};
+
+  if (!path.startsWith("/api/")) {
+    const file = STATIC[path === "/" ? "/index.html" : path];
+    if (!file) return { statusCode: 404, body: "Not found" };
+    return {
+      statusCode: 200,
+      headers: {
+        "content-type": file.type ?? "application/octet-stream",
+        "cache-control": path === "/" || path.endsWith(".html") || path === "/sw.js" ? "no-cache" : "public, max-age=300",
+      },
+      body: file.body.toString("base64"),
+      isBase64Encoded: true,
+    };
+  }
+
+  const body = parseBody(event);
+
+  if (method === "POST" && path === "/api/login") {
+    const member = MEMBERS[body.member];
+    if (!member) throw new HttpError(400, "誰が使うか選んでください");
+    if (!checkPasscode(body.passcode)) {
+      await new Promise((r) => setTimeout(r, 800)); // 総当たり対策
+      throw new HttpError(401, "合言葉が違います");
+    }
+    return json(200, { token: issueToken(member.id), member });
+  }
+
+  const memberId = verifyToken((event.headers?.authorization ?? "").replace(/^Bearer /, ""));
+  const me = MEMBERS[memberId];
+  if (!me) throw new HttpError(401, "もう一度ログインしてください");
+
+  if (method === "GET" && path === "/api/month") {
+    const month = monthParam(q.m);
+    const [budget, expenses] = await Promise.all([budgetFor(month), store.listExpenses(month)]);
+    return json(200, { month, me, members: Object.values(MEMBERS), budget, expenses });
+  }
+
+  if (method === "POST" && path === "/api/expenses") {
+    const amount = Math.round(Number(body.amount));
+    if (!Number.isFinite(amount) || amount === 0 || Math.abs(amount) > 10_000_000) throw new HttpError(400, "金額を入れてください");
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(body.date ?? "") ? body.date : todayJst();
+    const month = date.slice(0, 7);
+    const budget = await budgetFor(month);
+    if (!budget.categories.some((c) => c.id === body.categoryId)) throw new HttpError(400, "費目を選んでください");
+    const memo = String(body.memo ?? "").slice(0, 100);
+    const exp = await store.addExpense(month, { amount, categoryId: body.categoryId, memo, date, by: me.id });
+    return json(201, { month, expense: exp });
+  }
+
+  const del = path.match(/^\/api\/expenses\/([\w-]+)$/);
+  if (method === "DELETE" && del) {
+    const ok = await store.deleteExpense(monthParam(q.m), del[1]);
+    return ok ? json(200, { ok }) : json(404, { error: "見つかりません" });
+  }
+
+  if (method === "PUT" && path === "/api/budget") {
+    if (!me.admin) throw new HttpError(403, "予算の変更はサカイさんだけができます");
+    const month = monthParam(body.month);
+    const categories = validateCategories(body.categories);
+    await store.putBudget(month, { categories, updatedAt: new Date().toISOString(), updatedBy: me.id });
+    return json(200, { month, budget: await store.getBudget(month) });
+  }
+
+  throw new HttpError(404, "Not found");
+}
+
+// その月の予算。まだ無ければ前の月をコピー（前の月も無ければ初期値）して保存する。
+async function budgetFor(month) {
+  const existing = await store.getBudget(month);
+  if (existing) return existing;
+  const prev = await store.getBudget(prevMonth(month));
+  const created = { categories: prev?.categories ?? DEFAULT_CATEGORIES, updatedAt: new Date().toISOString(), copiedFrom: prev ? prevMonth(month) : "default" };
+  await store.putBudget(month, created);
+  return created;
+}
+
+function validateCategories(list) {
+  if (!Array.isArray(list) || list.length === 0 || list.length > 50) throw new HttpError(400, "費目が正しくありません");
+  const ids = new Set();
+  return list.map((c) => {
+    const id = String(c.id ?? "").slice(0, 30);
+    const name = String(c.name ?? "").trim().slice(0, 30);
+    const budget = Math.round(Number(c.budget));
+    if (!/^[\w-]+$/.test(id) || ids.has(id) || !name || !Number.isFinite(budget) || budget < 0) throw new HttpError(400, `費目「${name || id}」が正しくありません`);
+    ids.add(id);
+    return { id, name, icon: String(c.icon ?? "").slice(0, 4), group: c.group === "fixed" ? "fixed" : "living", budget, note: String(c.note ?? "").slice(0, 60) };
+  });
+}
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function json(statusCode, data) {
+  return { statusCode, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }, body: JSON.stringify(data) };
+}
+
+function parseBody(event) {
+  if (!event.body) return {};
+  const raw = event.isBase64Encoded ? Buffer.from(event.body, "base64").toString() : event.body;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, "送信内容が読めません");
+  }
+}
+
+export function todayJst() {
+  return new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
+}
+
+function monthParam(m) {
+  return /^\d{4}-(0[1-9]|1[0-2])$/.test(m ?? "") ? m : todayJst().slice(0, 7);
+}
+
+function prevMonth(month) {
+  const [y, m] = month.split("-").map(Number);
+  return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, "0")}`;
+}

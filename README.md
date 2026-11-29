@@ -1,0 +1,52 @@
+# わが家の予算（LifePlanAPP）
+
+夫婦で使う、超かんたんな予算管理アプリです。毎月の予算を決めて、その中に収めることだけに絞っています。
+将来は家計簿（CSV取り込み・OCR）やライフプランのシミュレーションに育てていく予定です。
+
+## できること
+
+- **生活費の残り**と「あと何日・1日あたりいくらまで使えるか」をホームに大きく表示
+- 費目ごとの残り予算。80%を超えると黄色、超えると赤で知らせる
+- 画面内のテンキーで、金額 → 費目 → 「記録」の3タップで入力（誰が入れたかは自動）
+- 履歴の確認と削除
+- 予算の編集（サカイさんのみ）。翌月は前月の予算を自動でコピー
+- iPhoneのホーム画面に置けるアプリ（PWA）。1分ごと・アプリに戻ったときに最新化して、夫婦の入力をすぐ反映
+
+予算の初期値は、家計簿Excel分析の「12月予算案」です（生活費49.7万円・固定費と積立40.3万円・合計約90万円）。
+
+## しくみ
+
+```
+iPhone（Safari / ホーム画面）
+   │  HTTPS
+   ▼
+Lambda 関数URL（Node.js 22）… 画面のファイルとAPIを両方返す
+   │
+   ▼
+DynamoDB（1テーブル）
+```
+
+- API Gateway・S3・CloudFront を使わず、AWSの常時無料枠に収まる構成です（費用は [docs/setup-iphone.md](docs/setup-iphone.md#費用の目安月)）
+- ログインは夫婦共通の合言葉。端末に180日有効のトークンを保存します
+- `main` に入ると GitHub Actions が AWS に自動デプロイします（鍵の保存が不要なOIDC方式）
+
+## 公開手順
+
+iPhoneだけで進められる手順を [docs/setup-iphone.md](docs/setup-iphone.md) にまとめています。
+
+## 開発
+
+```sh
+npm test                 # APIのテスト
+npm run dev              # http://localhost:8787 （合言葉: test、データはメモリ上）
+npm run build            # dist/app.zip（Lambdaにアップロードするもの）
+python3 scripts/make-icons.py  # アイコンを作り直す
+```
+
+| 場所 | 内容 |
+| --- | --- |
+| `src/server/` | Lambda（API・画面の配信・保存・認証）。`defaults.mjs` が予算の初期値 |
+| `src/web/` | 画面（ビルド不要のHTML/CSS/JS） |
+| `infra/bootstrap.yaml` | 初回だけ手で作る土台（デプロイ権限・予算アラート） |
+| `infra/app.yaml` | アプリ本体（Lambda・関数URL・DynamoDB） |
+| `.github/workflows/deploy.yml` | テストと自動デプロイ |

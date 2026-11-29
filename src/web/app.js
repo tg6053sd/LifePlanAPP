@@ -1,0 +1,373 @@
+// わが家の予算: 画面の処理（ビルド不要の素のJavaScript）
+const $ = (sel, el = document) => el.querySelector(sel);
+const app = $("#app");
+const yen = (n) => `¥${Math.round(n).toLocaleString("ja-JP")}`;
+const man = (n) => `${(n / 10000).toLocaleString("ja-JP", { maximumFractionDigits: 1 })}万円`;
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const todayJst = () => new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
+
+const state = {
+  token: load("token"),
+  month: todayJst().slice(0, 7),
+  tab: "home",
+  data: null,
+};
+
+function load(k) {
+  try { return localStorage.getItem(k); } catch { return null; }
+}
+function save(k, v) {
+  try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch { /* 保存できない環境でも動かす */ }
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: { "content-type": "application/json", authorization: `Bearer ${state.token ?? ""}`, ...(opts.headers ?? {}) },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== "/api/login") {
+    logout();
+    throw new Error(data.error ?? "ログインし直してください");
+  }
+  if (!res.ok) throw new Error(data.error ?? "通信に失敗しました");
+  return data;
+}
+
+// ---------------- ログイン ----------------
+function renderLogin() {
+  app.replaceChildren($("#tpl-login").content.cloneNode(true));
+  let member = load("member");
+  const btn = $("#login-btn");
+  const pass = $("#passcode");
+  const sync = () => {
+    app.querySelectorAll("[data-member]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.member === member)));
+    btn.disabled = !member || !pass.value;
+  };
+  app.querySelectorAll("[data-member]").forEach((b) => b.addEventListener("click", () => { member = b.dataset.member; sync(); }));
+  pass.addEventListener("input", sync);
+  const go = async () => {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const r = await api("/api/login", { method: "POST", body: { member, passcode: pass.value } });
+      state.token = r.token;
+      save("token", r.token);
+      save("member", member);
+      await refresh();
+    } catch (e) {
+      const el = $("#login-error");
+      el.textContent = e.message;
+      el.hidden = false;
+      sync();
+    }
+  };
+  btn.addEventListener("click", go);
+  pass.addEventListener("keydown", (e) => e.key === "Enter" && go());
+  sync();
+}
+
+function logout() {
+  state.token = null;
+  state.data = null;
+  save("token", null);
+  renderLogin();
+}
+
+// ---------------- データ取得と集計 ----------------
+async function refresh() {
+  if (!state.token) return renderLogin();
+  try {
+    state.data = await api(`/api/month?m=${state.month}`);
+    render();
+  } catch (e) {
+    if (state.token) toast(e.message, true);
+  }
+}
+
+function summarize(d) {
+  const spent = {};
+  for (const e of d.expenses) spent[e.categoryId] = (spent[e.categoryId] ?? 0) + e.amount;
+  const cats = d.budget.categories.map((c) => {
+    const s = spent[c.id] ?? 0;
+    const ratio = c.budget > 0 ? s / c.budget : s > 0 ? 2 : 0;
+    return { ...c, spent: s, rest: c.budget - s, ratio, level: ratio > 1 ? "over" : ratio >= 0.8 ? "warn" : "" };
+  });
+  const living = cats.filter((c) => c.group !== "fixed");
+  const fixed = cats.filter((c) => c.group === "fixed");
+  const sum = (arr, k) => arr.reduce((a, c) => a + c[k], 0);
+  return { cats, living, fixed, livingBudget: sum(living, "budget"), livingSpent: sum(living, "spent"), fixedBudget: sum(fixed, "budget"), fixedSpent: sum(fixed, "spent") };
+}
+
+function daysLeft(month) {
+  const today = todayJst();
+  const [y, m] = month.split("-").map(Number);
+  const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  if (today.slice(0, 7) !== month) return today < month ? last : 0;
+  return last - Number(today.slice(8, 10)) + 1;
+}
+
+// ---------------- 画面 ----------------
+function render() {
+  const d = state.data;
+  if (!d) return;
+  const [y, m] = state.month.split("-");
+  app.innerHTML = `
+    <header class="top">
+      <div class="month">
+        <button data-act="prev" aria-label="前の月">‹</button>
+        <h1>${Number(y)}年${Number(m)}月</h1>
+        <button data-act="next" aria-label="次の月">›</button>
+      </div>
+      <span class="me">${esc(d.me.name)}</span>
+    </header>
+    <main class="page">${state.tab === "home" ? homeHtml(d) : state.tab === "list" ? listHtml(d) : budgetHtml(d)}</main>
+    ${state.tab === "budget" ? "" : `<button class="fab" data-act="add">＋ 支出を入れる</button>`}
+    <nav class="tabs">
+      ${[["home", "🏠", "ホーム"], ["list", "🧾", "履歴"], ["budget", "⚙️", "予算"]]
+        .map(([id, ic, label]) => `<button data-tab="${id}" ${state.tab === id ? 'aria-current="page"' : ""}><span>${ic}</span>${label}</button>`)
+        .join("")}
+    </nav>`;
+  app.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => { state.tab = b.dataset.tab; render(); scrollTo(0, 0); }));
+  $('[data-act="prev"]').addEventListener("click", () => shiftMonth(-1));
+  $('[data-act="next"]').addEventListener("click", () => shiftMonth(1));
+  $('[data-act="add"]')?.addEventListener("click", () => openAdd());
+  app.querySelectorAll("[data-cat]").forEach((b) => b.addEventListener("click", () => openAdd(b.dataset.cat)));
+  app.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", () => removeExpense(b.dataset.del)));
+  $("#save-budget")?.addEventListener("click", saveBudget);
+  $("#logout")?.addEventListener("click", logout);
+  app.querySelectorAll(".edit-row input").forEach((i) => i.addEventListener("input", updateBudgetTotal));
+}
+
+function homeHtml(d) {
+  const s = summarize(d);
+  const rest = s.livingBudget - s.livingSpent;
+  const left = daysLeft(state.month);
+  const perDay = left > 0 ? Math.max(0, rest) / left : 0;
+  const pct = s.livingBudget ? Math.min(100, (s.livingSpent / s.livingBudget) * 100) : 0;
+  const lvl = rest < 0 ? "over" : s.livingSpent / s.livingBudget >= 0.8 ? "warn" : "";
+  const over = s.living.filter((c) => c.level === "over");
+  const warn = s.living.filter((c) => c.level === "warn");
+  return `
+    <section class="card summary">
+      <h2>生活費の残り</h2>
+      <div class="big num ${rest < 0 ? "over" : ""}">${rest < 0 ? "−" : ""}${yen(Math.abs(rest))}</div>
+      <div class="sub num"><span>使った ${yen(s.livingSpent)}</span><span>予算 ${yen(s.livingBudget)}</span></div>
+      <div class="bar ${lvl}"><span style="width:${pct}%"></span></div>
+      ${left > 0 ? `<div class="pace">あと${left}日。1日あたり <strong class="num">${yen(perDay)}</strong> まで使えます</div>` : ""}
+    </section>
+    ${over.length ? `<div class="alert over">⚠️ 予算オーバー: ${over.map((c) => `${esc(c.name)}（${yen(-c.rest)}超え）`).join("、")}</div>` : ""}
+    ${warn.length ? `<div class="alert warn">もうすぐ予算: ${warn.map((c) => `${esc(c.name)}（残り${yen(c.rest)}）`).join("、")}</div>` : ""}
+    <section class="card">
+      <h2>費目ごとの残り（タップで入力）</h2>
+      <div class="cats">${s.living.map(catHtml).join("")}</div>
+    </section>
+    <section class="card">
+      <details class="fixed">
+        <summary><span>固定費・積立（引き落とし）</span><span class="num">${man(s.fixedBudget)}</span></summary>
+        ${s.fixed.map((c) => `<div class="row"><span>${c.icon} ${esc(c.name)}</span><span class="num">${yen(c.budget)}</span></div>`).join("")}
+        <p class="muted" style="font-size:13px;margin:8px 0 0">決まった額が引き落とされる分です。入力は不要です。</p>
+      </details>
+    </section>
+    <p class="muted" style="text-align:center;font-size:13px;margin:0">今月の合計予算 ${man(s.livingBudget + s.fixedBudget)}（生活費 ${man(s.livingBudget)}・固定費 ${man(s.fixedBudget)}）</p>`;
+}
+
+function catHtml(c) {
+  const pct = c.budget ? Math.min(100, (c.spent / c.budget) * 100) : c.spent ? 100 : 0;
+  return `
+    <button class="cat" data-cat="${c.id}">
+      <span class="ic">${c.icon}</span>
+      <span class="nm">${esc(c.name)}</span>
+      <span class="rest num ${c.level}">${c.rest < 0 ? `${yen(-c.rest)}超え` : `残り${yen(c.rest)}`}</span>
+      <div class="bar ${c.level}"><span style="width:${pct}%"></span></div>
+      <span class="meta num"><span>使った ${yen(c.spent)}</span><span>予算 ${yen(c.budget)}</span></span>
+    </button>`;
+}
+
+function listHtml(d) {
+  if (!d.expenses.length) return `<section class="card"><p class="empty">まだ入力がありません。<br>右下のボタンから入れてみましょう。</p></section>`;
+  const cats = Object.fromEntries(d.budget.categories.map((c) => [c.id, c]));
+  const names = Object.fromEntries(d.members.map((m) => [m.id, m.name]));
+  const byDay = {};
+  for (const e of [...d.expenses].sort((a, b) => (a.date === b.date ? (a.createdAt < b.createdAt ? 1 : -1) : a.date < b.date ? 1 : -1))) (byDay[e.date] ??= []).push(e);
+  const total = d.expenses.reduce((a, e) => a + e.amount, 0);
+  return `
+    <section class="card">
+      <h2>入力した支出（${d.expenses.length}件・${yen(total)}）</h2>
+      ${Object.entries(byDay)
+        .map(([day, list]) => {
+          const dt = new Date(`${day}T00:00:00+09:00`);
+          const label = `${dt.getMonth() + 1}/${dt.getDate()}（${"日月火水木金土"[dt.getDay()]}）`;
+          return `<div class="day">${label}</div>${list
+            .map((e) => {
+              const c = cats[e.categoryId] ?? { icon: "❓", name: "削除された費目" };
+              return `<div class="exp">
+                <span class="ic">${c.icon}</span>
+                <div class="t"><div>${esc(c.name)}<span class="who-badge">${esc(names[e.by] ?? "")}</span></div><div>${esc(e.memo) || "&nbsp;"}</div></div>
+                <span class="amt num">${yen(e.amount)}</span>
+                <button class="del" data-del="${e.id}" aria-label="削除">✕</button>
+              </div>`;
+            })
+            .join("")}`;
+        })
+        .join("")}
+    </section>`;
+}
+
+function budgetHtml(d) {
+  const s = summarize(d);
+  const rows = (arr) =>
+    arr.map((c) => `<div class="edit-row"><span>${c.icon}</span><label for="b-${c.id}">${esc(c.name)}${c.note ? `<small class="muted" style="display:block;font-size:11px">${esc(c.note)}</small>` : ""}</label>
+      <input id="b-${c.id}" data-id="${c.id}" inputmode="numeric" value="${c.budget}" ${d.me.admin ? "" : "disabled"}></div>`).join("");
+  return `
+    <section class="card">
+      <h2>生活費の予算</h2>
+      ${rows(s.living)}
+      <div class="total-row"><span>生活費 計</span><span class="num" id="total-living">${yen(s.livingBudget)}</span></div>
+    </section>
+    <section class="card">
+      <h2>固定費・積立</h2>
+      ${rows(s.fixed)}
+      <div class="total-row"><span>固定費 計</span><span class="num" id="total-fixed">${yen(s.fixedBudget)}</span></div>
+    </section>
+    ${d.me.admin ? `<button class="primary" id="save-budget">この月の予算を保存</button>
+      <p class="muted" style="font-size:13px;margin:0">次の月を開くと、この月の予算が自動でコピーされます。</p>`
+      : `<p class="muted" style="font-size:13px;margin:0">予算の変更はサカイさんの画面からできます。</p>`}
+    <button class="ghost" id="logout">ログアウト</button>`;
+}
+
+function updateBudgetTotal() {
+  const s = summarize(state.data);
+  const val = (c) => Number($(`#b-${c.id}`)?.value.replace(/[^\d]/g, "") || 0);
+  $("#total-living").textContent = yen(s.living.reduce((a, c) => a + val(c), 0));
+  $("#total-fixed").textContent = yen(s.fixed.reduce((a, c) => a + val(c), 0));
+}
+
+async function saveBudget() {
+  const categories = state.data.budget.categories.map((c) => ({ ...c, budget: Number($(`#b-${c.id}`).value.replace(/[^\d]/g, "") || 0) }));
+  try {
+    await api("/api/budget", { method: "PUT", body: { month: state.month, categories } });
+    toast("予算を保存しました");
+    await refresh();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function shiftMonth(delta) {
+  const [y, m] = state.month.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1 + delta, 1));
+  state.month = dt.toISOString().slice(0, 7);
+  refresh();
+}
+
+async function removeExpense(id) {
+  const e = state.data.expenses.find((x) => x.id === id);
+  if (!e || !confirm(`${yen(e.amount)} の入力を消しますか？`)) return;
+  try {
+    await api(`/api/expenses/${id}?m=${state.month}`, { method: "DELETE" });
+    await refresh();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// ---------------- 入力シート ----------------
+function openAdd(categoryId) {
+  const s = summarize(state.data);
+  let selected = categoryId ?? load("lastCat") ?? s.living[0]?.id;
+  if (!s.living.some((c) => c.id === selected)) selected = s.living[0]?.id;
+  const thisMonth = todayJst().slice(0, 7) === state.month;
+  const defaultDate = thisMonth ? todayJst() : `${state.month}-01`;
+  let digits = "";
+
+  // iPhoneのキーボードで画面が隠れないよう、金額は画面内のテンキーで入れる
+  const bg = document.createElement("div");
+  bg.className = "sheet-bg";
+  bg.innerHTML = `
+    <div class="sheet" role="dialog" aria-label="支出を入れる">
+      <div class="sheet-head">
+        <button class="ghost" data-close>閉じる</button>
+        <strong>支出を入れる</strong>
+        <button class="ghost strong" id="save" disabled>記録</button>
+      </div>
+      <div class="amount num" id="amount" aria-live="polite">¥0</div>
+      <div class="after num" id="after"></div>
+      <div class="cat-grid">${s.living
+        .map((c) => `<button type="button" data-pick="${c.id}" aria-pressed="${c.id === selected}"><span>${c.icon}</span>${esc(c.name.split("・")[0])}</button>`)
+        .join("")}</div>
+      <div class="row2">
+        <input type="text" id="memo" placeholder="メモ（任意）" maxlength="100">
+        <input type="date" id="date" value="${defaultDate}">
+      </div>
+      <div class="keypad">${["1", "2", "3", "4", "5", "6", "7", "8", "9", "00", "0", "⌫"]
+        .map((k) => `<button type="button" data-key="${k}">${k}</button>`)
+        .join("")}</div>
+    </div>`;
+  document.body.append(bg);
+  const saveBtn = $("#save", bg);
+  const close = () => bg.remove();
+  const update = () => {
+    const n = Number(digits || 0);
+    $("#amount", bg).textContent = yen(n);
+    saveBtn.disabled = !n;
+    const c = s.living.find((x) => x.id === selected);
+    const after = c.rest - n;
+    const el = $("#after", bg);
+    const fmt = (v) => (v < 0 ? `${yen(-v)}超え` : `残り${yen(v)}`);
+    el.textContent = `${c.name}: ${fmt(c.rest)}${n ? ` → ${fmt(after)}` : ""}`;
+    el.className = `after num ${after < 0 ? "over" : after < c.budget * 0.2 ? "warn" : ""}`;
+  };
+  bg.addEventListener("click", (e) => e.target === bg && close());
+  $("[data-close]", bg).addEventListener("click", close);
+  bg.querySelectorAll("[data-key]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const k = b.dataset.key;
+      digits = k === "⌫" ? digits.slice(0, -1) : (digits + k).replace(/^0+/, "").slice(0, 8);
+      update();
+    })
+  );
+  bg.querySelectorAll("[data-pick]").forEach((b) =>
+    b.addEventListener("click", () => {
+      selected = b.dataset.pick;
+      bg.querySelectorAll("[data-pick]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+      update();
+    })
+  );
+  saveBtn.addEventListener("click", async () => {
+    saveBtn.disabled = true;
+    try {
+      const r = await api("/api/expenses", { method: "POST", body: { amount: Number(digits), categoryId: selected, memo: $("#memo", bg).value, date: $("#date", bg).value } });
+      save("lastCat", selected);
+      close();
+      state.month = r.month;
+      await refresh();
+      const c = summarize(state.data).cats.find((x) => x.id === selected);
+      if (c) toast(c.rest < 0 ? `⚠️ ${c.name}が予算を${yen(-c.rest)}超えました` : `記録しました。${c.name} 残り${yen(c.rest)}`, c.rest < 0);
+    } catch (e) {
+      toast(e.message, true);
+      saveBtn.disabled = false;
+    }
+  });
+  update();
+}
+
+let toastTimer;
+function toast(msg, bad = false) {
+  document.querySelector(".toast")?.remove();
+  const t = document.createElement("div");
+  t.className = `toast${bad ? " over" : ""}`;
+  t.textContent = msg;
+  document.body.append(t);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.remove(), 3000);
+}
+
+// アプリに戻ってきたとき・1分ごとに最新化（夫婦の入力をすぐ反映）
+const canAutoRefresh = () => document.visibilityState === "visible" && state.token && state.tab !== "budget" && !document.querySelector(".sheet-bg");
+document.addEventListener("visibilitychange", () => canAutoRefresh() && refresh());
+setInterval(() => canAutoRefresh() && refresh(), 60_000);
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+refresh();

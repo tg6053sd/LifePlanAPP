@@ -1,0 +1,67 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write # AWS へ鍵なしでログイン（OIDC）
+  contents: read
+
+concurrency: deploy
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm test
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ap-northeast-1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 設定の確認
+        env:
+          ROLE: ${{ secrets.AWS_ROLE_ARN }}
+          PASS: ${{ secrets.APP_PASSCODE }}
+        run: |
+          if [ -z "$ROLE" ] || [ -z "$PASS" ]; then
+            echo "::error::GitHub の Secrets に AWS_ROLE_ARN と APP_PASSCODE を登録してください（docs/setup-iphone.md の手順4）"
+            exit 1
+          fi
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: AWS の土台を作成・更新（CloudFormation）
+        run: |
+          aws cloudformation deploy \
+            --stack-name kakeibo-app \
+            --template-file infra/app.yaml \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --parameter-overrides "Passcode=${{ secrets.APP_PASSCODE }}" \
+            --no-fail-on-empty-changeset
+
+      - name: アプリのコードを更新
+        run: |
+          npm run build
+          aws lambda update-function-code --function-name kakeibo-app --zip-file fileb://dist/app.zip --output text --query LastUpdateStatus
+          aws lambda wait function-updated --function-name kakeibo-app
+
+      - name: アプリのURLを表示
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name kakeibo-app --query "Stacks[0].Outputs[?OutputKey=='AppUrl'].OutputValue" --output text)
+          echo "アプリのURL: $URL"
+          echo "## アプリのURL" >> "$GITHUB_STEP_SUMMARY"
+          echo "$URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "iPhoneのSafariで開き、共有ボタン →「ホーム画面に追加」" >> "$GITHUB_STEP_SUMMARY"

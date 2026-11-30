@@ -7,7 +7,7 @@ import { DEFAULT_CATEGORIES, DEFAULT_INCOME, MEMBERS } from "./defaults.mjs";
 import { checkPasscode, issueToken, verifyToken } from "./auth.mjs";
 import { shopKey, findDate, guessCategory } from "../web/receipt-parse.mjs";
 import { readReceiptImage } from "./ocr.mjs";
-import { isPayment, isKind, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, treeIndex, normalizeBudget, splitByKind, budgetTotals } from "../web/categories.mjs";
+import { isPayment, isKind, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, pruneTree, treeIndex, normalizeBudget, splitByKind, budgetTotals } from "../web/categories.mjs";
 
 // AIでのレシート読み取りは月にこの回数まで（1回 約2.5円 → 120回で約300円）
 const OCR_MONTHLY_LIMIT = Number(process.env.OCR_MONTHLY_LIMIT || 120);
@@ -282,7 +282,8 @@ function validateCategories(list) {
 
 // ---------------- 分類・費目、臨時費、収入 ----------------
 async function loadTree() {
-  return (await store.getDoc("SETTINGS", "TREE")) ?? defaultTree();
+  // 実績の無い費目を外す前に保存された一覧も、読むときに外す（設定画面で保存すると pruned 付きで残る）
+  return pruneTree(await store.getDoc("SETTINGS", "TREE")) ?? defaultTree();
 }
 
 // 送られてきた分類・費目を検査する。前の一覧にあって送られてこなかったものは「削除」として残す（過去の支出の名前を出すため）
@@ -322,7 +323,7 @@ function validateTree(input, prev) {
   if (!live.length) throw new HttpError(400, "分類を1つ以上残してください");
   const dup = live.find((c, i) => live.findIndex((x) => x.name === c.name) !== i);
   if (dup) throw new HttpError(400, `同じ名前の分類「${dup.name}」が2つあります`);
-  return { v: 1, cats };
+  return { v: 1, pruned: true, cats };
 }
 
 // 臨時費の年間予算。まだ無い年は前の年の予定をそのまま使う（保存はしない。パパが保存したときに作る）

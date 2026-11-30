@@ -1009,24 +1009,45 @@ async function removeExpense(id) {
 }
 
 // ---------------- 入力シート ----------------
+// よく使う費目（ワンタップで選べるボタン）。この端末で記録した回数＋今月の夫婦の入力で多い順に7つ、並びは設定の順で固定
+const QUICK_DEFAULTS = ["food/食料品", "food/外食", "food/その他食費", "daily/日用品", "daily/子育て用品", "transport/電車", "clothes/衣服", "medical/医療費"];
+function quickPicks(extra) {
+  let counts = {};
+  try { counts = JSON.parse(load("quickCounts") || "{}"); } catch { counts = {}; }
+  for (const e of state.data.expenses) if (e.subId) counts[`${e.categoryId}/${e.subId}`] = (counts[`${e.categoryId}/${e.subId}`] ?? 0) + 0.5;
+  QUICK_DEFAULTS.forEach((k, i) => (counts[k] = (counts[k] ?? 0) + (QUICK_DEFAULTS.length - i) / 100)); // 同じ回数なら初期の順
+  const order = ix.cats.flatMap((c) => c.subs.map((x) => `${c.id}/${x.id}`));
+  const live = new Set(order);
+  const top = Object.entries(counts).filter(([k]) => live.has(k)).sort((a, b) => b[1] - a[1]).slice(0, 7).map(([k]) => k);
+  if (extra && live.has(extra) && !top.includes(extra)) top[top.length < 7 ? top.length : 6] = extra; // 選んだ費目は必ず見えるように
+  return top.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+}
+function countQuick(key) {
+  let counts = {};
+  try { counts = JSON.parse(load("quickCounts") || "{}"); } catch { counts = {}; }
+  counts[key] = (counts[key] ?? 0) + 1;
+  save("quickCounts", JSON.stringify(counts));
+}
+
 function openAdd(categoryId, subId) {
   const s = summarize(state.data);
   // 分類は設定の一覧（今ある分類すべて）。生活費の予算の行があれば残りを出す
   const cats = ix.cats.map((c) => ({ ...c, line: s.living.find((l) => l.id === c.id) ?? null }));
-  let selected = categoryId ?? load("lastCat") ?? cats[0]?.id;
-  if (!ix.activeCat(selected)) selected = cats[0]?.id;
   // 費目（中項目）: 分類ごとに前回選んだもの → 分類のいつもの費目
   const subFor = (cat) => {
     const last = load(`lastSub:${cat}`);
     return ix.isSub(cat, last) ? last : ix.defaultSub(cat);
   };
-  let selectedSub = ix.isSub(selected, subId) ? subId : subFor(selected);
-  // 支払方法: 前回と同じ（初めてはカード）
+  // 最初に選ばれている費目: ホームでタップした分類 → 前回の費目 → よく使う費目の先頭
+  let selected = categoryId ?? load("lastCat");
+  if (!ix.activeCat(selected)) selected = null;
+  let selectedSub = selected ? (ix.isSub(selected, subId) ? subId : subFor(selected)) : null;
+  if (!selected) {
+    const [c, x] = (quickPicks()[0] ?? "").split("/");
+    if (ix.isSub(c, x)) [selected, selectedSub] = [c, x];
+  }
+  // 支払方法: 前回と同じ（初めてはカード）。ふだんは1つのボタンにたたんでおく
   let payment = isPayment(load("lastPay")) ? load("lastPay") : "card";
-  // 予算のある分類だけ最初に並べ、残りは「ほかの分類」で開く（スマホで画面が長くならないように）
-  const main = cats.filter((c) => c.line && (c.line.budget > 0 || c.line.spent > 0));
-  const more = cats.filter((c) => !main.includes(c));
-  const catBtn = (c) => `<button type="button" data-pick="${c.id}" aria-pressed="${c.id === selected}"><span>${c.icon}</span>${esc(c.name)}</button>`;
   const thisMonth = todayJst().slice(0, 7) === state.month;
   const defaultDate = thisMonth ? todayJst() : `${state.month}-01`;
   let digits = "";
@@ -1034,34 +1055,41 @@ function openAdd(categoryId, subId) {
   let ocrShop = "";
 
   // iPhoneのキーボードで画面が隠れないよう、金額は画面内のテンキーで入れる
+  // 文字は大きく、操作は「金額 → 費目（よく使うものはワンタップ）→ 記録する」の3回
   const bg = document.createElement("div");
   bg.className = "sheet-bg";
   bg.innerHTML = `
-    <div class="sheet" role="dialog" aria-label="支出を入れる">
+    <div class="sheet add-sheet" role="dialog" aria-label="支出を入れる">
       <div class="sheet-head">
         <button class="ghost" data-close>閉じる</button>
         <strong>支出を入れる</strong>
-        <button class="ghost strong" id="save" disabled>記録</button>
+        <label class="ghost receipt-mini" title="レシートで入力">📷 レシート<input type="file" accept="image/*" id="receipt" hidden></label>
       </div>
-      <label class="receipt-btn">📷 レシートで入力<input type="file" accept="image/*" id="receipt" hidden></label>
       <div class="ocr-status" id="ocr-status" aria-live="polite" hidden></div>
-      <div class="amount num" id="amount" aria-live="polite">¥0</div>
-      <div class="after num" id="after"></div>
-      <div class="cat-grid">${main.map(catBtn).join("")}${more.length ? `<button type="button" class="more" id="more-cats" aria-expanded="false"><span>＋</span>ほかの分類</button>` : ""}</div>
-      <div class="cat-grid" id="more-grid" hidden>${more.map(catBtn).join("")}</div>
-      <div class="sub-row" id="sub-row" role="radiogroup" aria-label="費目"></div>
-      <div class="pay-row" role="radiogroup" aria-label="支払方法">${PAYMENTS.map((p) => `<button type="button" data-pay="${p.id}" aria-pressed="${p.id === payment}" title="${esc(p.label)}">${p.icon} ${esc(p.name)}</button>`).join("")}</div>
-      <div class="memo-row">
-        <input type="text" id="memo" placeholder="メモ・お店（任意）" maxlength="100" enterkeyhint="done">
-        <button type="button" class="memo-clear" id="memo-clear" aria-label="メモを消す" hidden>✕</button>
+      <div class="amount-box">
+        <div class="amount num" id="amount" aria-live="polite">¥0</div>
+        <div class="after num" id="after"></div>
       </div>
-      <div class="row2">
+      <div class="q-title">何に使いましたか？</div>
+      <div class="quick-grid" id="quick" role="radiogroup" aria-label="費目"></div>
+      <div class="opt-row">
+        <button type="button" class="opt" id="opt-pay" aria-expanded="false"></button>
+        <button type="button" class="opt" id="opt-date" aria-expanded="false"></button>
+        <button type="button" class="opt" id="opt-memo" aria-expanded="false"></button>
+      </div>
+      <div class="pay-row" id="pay-row" role="radiogroup" aria-label="支払方法" hidden>${PAYMENTS.map((p) => `<button type="button" data-pay="${p.id}" aria-pressed="${p.id === payment}" title="${esc(p.label)}">${p.icon}<br>${esc(p.name)}</button>`).join("")}</div>
+      <div class="row2" id="date-row" hidden>
         <label for="date" class="muted">日付</label>
         <input type="date" id="date" value="${defaultDate}">
       </div>
+      <div class="memo-row" id="memo-row" hidden>
+        <input type="text" id="memo" placeholder="メモ・お店（なくてもOK）" maxlength="100" enterkeyhint="done">
+        <button type="button" class="memo-clear" id="memo-clear" aria-label="メモを消す" hidden>✕</button>
+      </div>
       <div class="keypad">${["1", "2", "3", "4", "5", "6", "7", "8", "9", "00", "0", "⌫"]
-        .map((k) => `<button type="button" data-key="${k}">${k}</button>`)
+        .map((k) => `<button type="button" data-key="${k}" ${k === "⌫" ? 'aria-label="1文字消す"' : ""}>${k}</button>`)
         .join("")}</div>
+      <button class="primary save-big" id="save" disabled>記録する</button>
     </div>`;
   document.body.append(bg);
   const saveBtn = $("#save", bg);
@@ -1069,10 +1097,11 @@ function openAdd(categoryId, subId) {
   const update = () => {
     const n = Number(digits || 0);
     $("#amount", bg).textContent = yen(n);
-    saveBtn.disabled = !n;
+    saveBtn.disabled = !n || !selected;
+    saveBtn.textContent = !n ? "金額を入れてください" : !selected ? "何に使ったか選んでください" : `${yen(n)} を記録する`;
     const el = $("#after", bg);
     const fmt = (v) => (v < 0 ? `${yen(-v)}超え` : `残り${yen(v)}`);
-    const kind = ix.kindOf(selected, selectedSub);
+    const kind = selected ? ix.kindOf(selected, selectedSub) : null;
     // 生活費は分類の残り、臨時費はこの月の予定の残り、投資は残りを出さない
     const c = kind === "living" ? cats.find((x) => x.id === selected)?.line : kind === "special" ? specialLine() : null;
     if (!c) {
@@ -1099,53 +1128,112 @@ function openAdd(categoryId, subId) {
     const plan = x?.plan ?? 0;
     return { name: ix.subName(selected, selectedSub), budget: plan, rest: plan - (x?.spent ?? 0) };
   };
-  // 分類を選ぶと、その分類の費目が並ぶ（MFと同じ2段階）。費目は前回のものが選ばれた状態になる。臨時費・投資の費目には印をつける
-  const renderSubs = () => {
-    const subs = ix.activeCat(selected)?.subs ?? [];
-    const row = $("#sub-row", bg);
-    row.hidden = !subs.length;
-    row.innerHTML = subs
-      .map((x) => `<button type="button" data-sub="${esc(x.id)}" aria-pressed="${x.id === selectedSub}">${esc(x.name)}${x.kind !== "living" ? `<span class="kind-badge ${x.kind}">${kindName(x.kind)}</span>` : ""}</button>`)
-      .join("");
-    row.querySelectorAll("[data-sub]").forEach((b) =>
+
+  // よく使う費目のボタン（7つ）＋「ほかの費目」。押すだけで分類と費目が決まる
+  const renderQuick = () => {
+    const keys = quickPicks(selected && selectedSub ? `${selected}/${selectedSub}` : null);
+    $("#quick", bg).innerHTML =
+      keys
+        .map((k) => {
+          const [cid, sid] = k.split("/");
+          const c = ix.cat(cid);
+          const kind = ix.kindOf(cid, sid);
+          return `<button type="button" data-q="${esc(k)}" aria-pressed="${cid === selected && sid === selectedSub}">
+            <span class="q-ic">${c.icon}</span><span class="q-name">${esc(ix.subName(cid, sid))}</span>${kind !== "living" ? `<span class="kind-badge ${kind}">${kindName(kind)}</span>` : ""}</button>`;
+        })
+        .join("") + `<button type="button" class="q-more" id="q-more"><span class="q-ic">🔍</span><span class="q-name">ほかの費目</span></button>`;
+    $("#quick", bg).querySelectorAll("[data-q]").forEach((b) =>
       b.addEventListener("click", () => {
         userPicked = true;
-        pickSub(b.dataset.sub);
+        const [cid, sid] = b.dataset.q.split("/");
+        pick(cid, sid);
         if (ocrShop || $("#memo", bg).value) status("費目を直しました。次からこのお店はこの費目で入ります");
       })
     );
-    row.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "center" });
-  };
-  const pickSub = (id) => {
-    selectedSub = id;
-    $("#sub-row", bg).querySelectorAll("[data-sub]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.sub === id)));
-    update();
+    $("#q-more", bg).addEventListener("click", openPicker);
   };
   const pick = (id, sub) => {
     selected = id;
     selectedSub = ix.isSub(id, sub) ? sub : subFor(id);
-    bg.querySelectorAll("[data-pick]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.pick === id)));
-    if (more.some((c) => c.id === id)) showMore();
-    renderSubs();
+    renderQuick();
     update();
   };
-  const showMore = () => {
-    $("#more-grid", bg).hidden = false;
-    $("#more-cats", bg)?.remove();
+
+  // 「ほかの費目」: 分類を押すとその費目が大きなボタンで並ぶ（MFと同じ2段階）
+  const openPicker = () => {
+    const panel = document.createElement("div");
+    panel.className = "sheet picker";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", "費目を選ぶ");
+    panel.innerHTML = `
+      <div class="sheet-head"><button class="ghost" data-back>‹ もどる</button><strong>費目を選ぶ</strong><span></span></div>
+      ${ix.cats
+        .map(
+          (c) => `<details ${c.id === selected ? "open" : ""}><summary><span class="q-ic">${c.icon}</span>${esc(c.name)}</summary>
+          <div class="pick-subs">${c.subs
+            .map((x) => `<button type="button" data-ps="${esc(c.id)}/${esc(x.id)}" aria-pressed="${c.id === selected && x.id === selectedSub}">${esc(x.name)}${x.kind !== "living" ? `<span class="kind-badge ${x.kind}">${kindName(x.kind)}</span>` : ""}</button>`)
+            .join("")}</div></details>`
+        )
+        .join("")}`;
+    // 入力シートの代わりに表示し、もどる・選んだら入力シートに戻る
+    const main = $(".add-sheet", bg);
+    main.hidden = true;
+    bg.append(panel);
+    const back = () => {
+      panel.remove();
+      main.style.animation = "none"; // 戻るときは下から出てくる動きをしない
+      main.hidden = false;
+    };
+    panel.querySelector("[data-back]").addEventListener("click", back);
+    // 1つ開いたら他は閉じる（長くならないように）
+    panel.querySelectorAll("details").forEach((d) => d.addEventListener("toggle", () => d.open && panel.querySelectorAll("details").forEach((o) => o !== d && (o.open = false))));
+    panel.querySelectorAll("[data-ps]").forEach((b) =>
+      b.addEventListener("click", () => {
+        userPicked = true;
+        const [cid, sid] = b.dataset.ps.split("/");
+        pick(cid, sid);
+        back();
+        if (ocrShop || $("#memo", bg).value) status("費目を直しました。次からこのお店はこの費目で入ります");
+      })
+    );
+    const open = panel.querySelector("details[open]");
+    if (open) panel.scrollTop = open.offsetTop - 60;
   };
-  $("#more-cats", bg)?.addEventListener("click", showMore);
-  bg.querySelectorAll("[data-pick]").forEach((b) =>
-    b.addEventListener("click", () => {
-      userPicked = true;
-      pick(b.dataset.pick);
-      if (ocrShop || $("#memo", bg).value) status("費目を直しました。次からこのお店はこの費目で入ります");
-    })
-  );
+
+  // 支払方法・日付・メモは、ふだんは小さなボタン1列にたたむ（押すと開く）
+  const toggle = (btnId, rowId, force) => {
+    const row = $(rowId, bg);
+    row.hidden = force === undefined ? !row.hidden : !force;
+    $(btnId, bg).setAttribute("aria-expanded", String(!row.hidden));
+  };
+  const syncOpts = () => {
+    const p = paymentOf(payment);
+    $("#opt-pay", bg).innerHTML = `${p.icon} ${esc(p.name)} <small>▾</small>`;
+    const d = $("#date", bg).value;
+    const dt = new Date(`${d}T00:00:00+09:00`);
+    const dayLabel = d === todayJst() ? "今日" : `${dt.getMonth() + 1}/${dt.getDate()}`;
+    $("#opt-date", bg).innerHTML = `📅 ${dayLabel} <small>▾</small>`;
+    $("#opt-memo", bg).innerHTML = $("#memo", bg).value ? "✏️ メモあり" : "✏️ メモ";
+  };
+  $("#opt-pay", bg).addEventListener("click", () => toggle("#opt-pay", "#pay-row"));
+  $("#opt-date", bg).addEventListener("click", () => toggle("#opt-date", "#date-row"));
+  $("#opt-memo", bg).addEventListener("click", () => {
+    toggle("#opt-memo", "#memo-row");
+    if (!$("#memo-row", bg).hidden) $("#memo", bg).focus();
+  });
+  $("#date", bg).addEventListener("change", syncOpts);
+  $("#memo", bg).addEventListener("input", syncOpts);
   const pickPay = (id) => {
     payment = id;
     bg.querySelectorAll("[data-pay]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.pay === id)));
+    syncOpts();
   };
-  bg.querySelectorAll("[data-pay]").forEach((b) => b.addEventListener("click", () => pickPay(b.dataset.pay)));
+  bg.querySelectorAll("[data-pay]").forEach((b) =>
+    b.addEventListener("click", () => {
+      pickPay(b.dataset.pay);
+      toggle("#opt-pay", "#pay-row", false); // 選んだらすぐ閉じる
+    })
+  );
   const status = (msg, bad = false) => {
     const el = $("#ocr-status", bg);
     el.hidden = !msg;
@@ -1178,6 +1266,7 @@ function openAdd(categoryId, subId) {
     $("#memo", bg).value = "";
     ocrShop = "";
     syncClear();
+    syncOpts();
     $("#memo", bg).focus();
   });
 
@@ -1193,7 +1282,7 @@ function openAdd(categoryId, subId) {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    const btn = $(".receipt-btn", bg);
+    const btn = $(".receipt-mini", bg);
     btn.classList.add("busy");
     try {
       const { readReceipt } = await import("/receipt.js");
@@ -1206,6 +1295,7 @@ function openAdd(categoryId, subId) {
       if (r.date) {
         $("#date", bg).value = r.date;
         filled.push("日付");
+        syncOpts();
       }
       if (isPayment(r.payment)) {
         pickPay(r.payment);
@@ -1215,6 +1305,7 @@ function openAdd(categoryId, subId) {
       if (r.shop && r.via === "ai") {
         $("#memo", bg).value = r.shop;
         syncClear();
+        syncOpts();
         ocrShop = r.shop;
       }
       userPicked = false;
@@ -1243,6 +1334,7 @@ function openAdd(categoryId, subId) {
       save("lastCat", selected);
       if (selectedSub) save(`lastSub:${selected}`, selectedSub);
       save("lastPay", payment);
+      if (selectedSub) countQuick(`${selected}/${selectedSub}`);
       close();
       state.month = r.month;
       await refresh();
@@ -1262,7 +1354,8 @@ function openAdd(categoryId, subId) {
       saveBtn.disabled = false;
     }
   });
-  renderSubs();
+  renderQuick();
+  syncOpts();
   update();
 }
 

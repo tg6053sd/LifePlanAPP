@@ -12,6 +12,7 @@ const state = {
   month: todayJst().slice(0, 7),
   tab: "home",
   data: null,
+  report: null, // 月次レポート（レポートのタブを開いたときだけ読む）
 };
 
 function load(k) {
@@ -80,7 +81,13 @@ function logout() {
 async function refresh() {
   if (!state.token) return renderLogin();
   try {
-    state.data = await api(`/api/month?m=${state.month}`);
+    const thisMonth = todayJst().slice(0, 7) === state.month;
+    const [data, report] = await Promise.all([
+      api(`/api/month?m=${state.month}`),
+      state.tab === "report" ? api(`/api/report?m=${state.month}${thisMonth ? `&d=${Number(todayJst().slice(8, 10))}` : ""}`) : null,
+    ]);
+    state.data = data;
+    state.report = report;
     render();
   } catch (e) {
     if (state.token) toast(e.message, true);
@@ -123,14 +130,26 @@ function render() {
       </div>
       <span class="me">${esc(d.me.name)}</span>
     </header>
-    <main class="page">${state.tab === "home" ? homeHtml(d) : state.tab === "list" ? listHtml(d) : budgetHtml(d)}</main>
-    ${state.tab === "budget" ? "" : `<button class="fab" data-act="add">＋ 支出を入れる</button>`}
+    <main class="page">${{ home: homeHtml, list: listHtml, report: reportHtml, budget: budgetHtml }[state.tab](d)}</main>
+    ${state.tab === "home" || state.tab === "list" ? `<button class="fab" data-act="add">＋ 支出を入れる</button>` : ""}
     <nav class="tabs">
-      ${[["home", "🏠", "ホーム"], ["list", "🧾", "履歴"], ["budget", "⚙️", "予算"]]
+      ${[["home", "🏠", "ホーム"], ["list", "🧾", "履歴"], ["report", "📊", "レポート"], ["budget", "⚙️", "予算"]]
         .map(([id, ic, label]) => `<button data-tab="${id}" ${state.tab === id ? 'aria-current="page"' : ""}><span>${ic}</span>${label}</button>`)
         .join("")}
     </nav>`;
-  app.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => { state.tab = b.dataset.tab; render(); scrollTo(0, 0); }));
+  app.querySelectorAll("[data-tab]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.tab = b.dataset.tab;
+      scrollTo(0, 0);
+      // レポートは開いたときに読み込む（それまでは「読み込み中」を表示）
+      if (state.tab === "report" && state.report?.month !== state.month) {
+        state.report = null;
+        render();
+        refresh();
+      } else render();
+    })
+  );
+  app.querySelectorAll("[data-goto]").forEach((b) => b.addEventListener("click", () => { state.month = b.dataset.goto; refresh(); }));
   $('[data-act="prev"]').addEventListener("click", () => shiftMonth(-1));
   $('[data-act="next"]').addEventListener("click", () => shiftMonth(1));
   $('[data-act="add"]')?.addEventListener("click", () => openAdd());
@@ -213,6 +232,111 @@ function listHtml(d) {
             .join("")}`;
         })
         .join("")}
+    </section>`;
+}
+
+// ---------------- 月次レポート ----------------
+// 生活費（日々入力する費目）について、月ごとの推移・前月比・予算対比を見る。固定費は予算額のままなので対象外
+function reportHtml() {
+  const r = state.report;
+  if (!r || r.month !== state.month) return `<section class="card"><p class="empty">レポートを読み込み中…</p></section>`;
+  const living = r.categories.filter((c) => c.group !== "fixed");
+  const ids = new Set(living.map((c) => c.id));
+  const today = todayJst();
+  const inProgress = today.slice(0, 7) === r.month;
+  const day = Number(today.slice(8, 10));
+  const [y, m] = r.month.split("-").map(Number);
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  // 途中の月は「前月の同じ日まで」と比べる
+  const used = (row, id) => (inProgress ? row.spentToDay?.[id] : row.spent[id]) ?? 0;
+  const total = (row, pick = (x, id) => x.spent[id] ?? 0) => living.reduce((a, c) => a + pick(row, c.id), 0);
+  const budgetOf = (row) => (row.budget ? living.reduce((a, c) => a + (row.budget[c.id] ?? 0), 0) : null);
+  // 予算に無い費目（削除された費目）の分も合計に入れる
+  const others = (row, src = row.spent) => Object.entries(src ?? {}).reduce((a, [id, v]) => a + (ids.has(id) || r.categories.some((c) => c.id === id) ? 0 : v), 0);
+
+  const cur = r.months.at(-1);
+  const prev = r.months.at(-2);
+  const curTotal = total(cur) + others(cur);
+  const curBudget = budgetOf(cur) ?? 0;
+  const prevComparable = total(prev, used) + others(prev, inProgress ? prev.spentToDay : prev.spent);
+  const prevHas = prev.count > 0;
+  const diff = curTotal - prevComparable;
+  const pace = inProgress ? (curBudget * day) / lastDay : curBudget;
+  const paceDiff = curTotal - pace;
+
+  // 推移グラフ（縦棒）: 棒=使った額、横線=その月の予算
+  const series = r.months.map((row) => ({ month: row.month, spent: total(row) + others(row), budget: budgetOf(row), count: row.count }));
+  const max = Math.max(1, ...series.map((x) => Math.max(x.spent, x.budget ?? 0)));
+  const bars = series
+    .map((x) => {
+      const h = (x.spent / max) * 100;
+      const bh = x.budget != null ? (x.budget / max) * 100 : null;
+      const over = x.budget != null && x.spent > x.budget;
+      const sel = x.month === r.month;
+      const mm = Number(x.month.slice(5));
+      const tip = `${Number(x.month.slice(0, 4))}年${mm}月 使った ${yen(x.spent)}${x.budget != null ? `／予算 ${yen(x.budget)}` : ""}`;
+      return `<button class="tcol${sel ? " sel" : ""}" data-goto="${x.month}" title="${tip}" aria-label="${tip}">
+        <span class="tval num">${x.count ? man(x.spent).replace("万円", "万") : "—"}</span>
+        <span class="tplot">
+          <span class="tbar${over ? " over" : ""}" style="height:${h}%"></span>
+          ${bh != null ? `<span class="tbud" style="bottom:${bh}%"></span>` : ""}
+        </span>
+        <span class="tlab">${mm}月${over ? `<em>超</em>` : ""}</span>
+      </button>`;
+    })
+    .join("");
+
+  // 費目ごと: 使った額の多い順
+  const rows = living
+    .map((c) => {
+      const s = cur.spent[c.id] ?? 0;
+      const b = cur.budget?.[c.id] ?? c.budget;
+      const p = used(prev, c.id);
+      const ratio = b > 0 ? s / b : s > 0 ? 2 : 0;
+      const level = ratio > 1 ? "over" : ratio >= 0.8 ? "warn" : "";
+      const hist = r.months.map((row) => row.spent[c.id] ?? 0);
+      return { c, s, b, p, ratio, level, hist };
+    })
+    .sort((a, b) => b.s - a.s || b.b - a.b);
+  const delta = (v, has = true) =>
+    !has ? `<span class="muted">—</span>` : v === 0 ? `<span class="muted">±0</span>` : `<span class="${v > 0 ? "up" : "down"}">${v > 0 ? "▲" : "▼"}${yen(Math.abs(v))}</span>`;
+  const hmax = (arr) => Math.max(1, ...arr);
+
+  return `
+    <section class="card summary">
+      <h2>${m}月の生活費${inProgress ? `（${day}日まで）` : ""}</h2>
+      <div class="big num ${curBudget && curTotal > curBudget ? "over" : ""}">${yen(curTotal)}</div>
+      <div class="sub num"><span>予算 ${yen(curBudget)}</span><span>${curBudget ? `${Math.round((curTotal / curBudget) * 100)}%` : ""}</span></div>
+      <div class="bar ${curBudget && curTotal > curBudget ? "over" : curBudget && curTotal >= curBudget * 0.8 ? "warn" : ""}"><span style="width:${curBudget ? Math.min(100, (curTotal / curBudget) * 100) : 0}%"></span>${inProgress && curBudget ? `<i class="pace-mark" style="left:${(day / lastDay) * 100}%"></i>` : ""}</div>
+      <div class="kpis">
+        <div><small>${inProgress ? "先月の同じ日までより" : "先月より"}</small><strong class="num">${delta(diff, prevHas)}</strong>${prevHas && prevComparable ? `<small class="num">（${yen(prevComparable)}）</small>` : ""}</div>
+        <div><small>${inProgress ? "予算のペースより" : "予算より"}</small><strong class="num">${curBudget ? delta(paceDiff) : "—"}</strong>${inProgress && curBudget ? `<small>縦線が今日のペース</small>` : ""}</div>
+      </div>
+    </section>
+    <section class="card">
+      <h2>生活費の推移（タップでその月へ）</h2>
+      <div class="trend">${bars}</div>
+      <p class="legend muted"><span class="lg-bar"></span>使った額 <span class="lg-bud"></span>予算</p>
+    </section>
+    <section class="card">
+      <h2>費目ごと（${inProgress ? "前月比は先月の同じ日まで" : "前月比は先月の合計"}と）</h2>
+      <div class="rhead muted"><span>費目</span><span>使った／予算</span><span>前月比</span></div>
+      ${rows
+        .map(
+          (x) => `<details class="rrow">
+        <summary>
+          <span class="nm">${x.c.icon} ${esc(x.c.name)}</span>
+          <span class="amt num"><span>${yen(x.s)}</span><small class="${x.level}">${x.b ? `${Math.round(x.ratio * 100)}%` : "予算なし"}</small></span>
+          <span class="dl num">${delta(x.s - x.p, prevHas)}</span>
+          <span class="bar mini ${x.level}"><span style="width:${x.b ? Math.min(100, x.ratio * 100) : x.s ? 100 : 0}%"></span></span>
+        </summary>
+        <div class="spark">${x.hist
+          .map((v, i) => `<span title="${Number(r.months[i].month.slice(5))}月 ${yen(v)}"><i style="height:${(v / hmax(x.hist)) * 100}%"></i><small>${Number(r.months[i].month.slice(5))}月</small><small class="num">${v ? man(v).replace("万円", "万") : "0"}</small></span>`)
+          .join("")}</div>
+      </details>`
+        )
+        .join("")}
+      <p class="muted" style="font-size:12px;margin:10px 0 0">費目をタップすると${r.months.length}か月の推移が出ます。予算は「⚙️予算」で変えられます。</p>
     </section>`;
 }
 

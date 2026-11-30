@@ -78,6 +78,22 @@ async function route(event) {
     return json(200, { month, me, members: Object.values(MEMBERS), budget, expenses, rules });
   }
 
+  // 月次レポート: 選んだ月とその前の月々（既定6か月）について、費目ごとの支出と予算を返す
+  if (method === "GET" && path === "/api/report") {
+    const month = monthParam(q.m);
+    const n = Math.min(12, Math.max(2, Number(q.n) || 6));
+    const months = Array.from({ length: n }, (_, i) => shiftMonth(month, i - n + 1));
+    const day = /^\d{1,2}$/.test(q.d ?? "") && q.d >= 1 && q.d <= 31 ? Number(q.d) : 0;
+    const current = await budgetFor(month); // 表示する費目は選んだ月の予算に合わせる
+    const rows = await Promise.all(
+      months.map(async (m) => {
+        const [budget, expenses] = await Promise.all([m === month ? current : store.getBudget(m), store.listExpenses(m)]);
+        return monthReport(m, budget, expenses, day);
+      })
+    );
+    return json(200, { month, categories: current.categories, months: rows });
+  }
+
   if (method === "POST" && path === "/api/expenses") {
     const amount = Math.round(Number(body.amount));
     if (!Number.isFinite(amount) || amount === 0 || Math.abs(amount) > 10_000_000) throw new HttpError(400, "金額を入れてください");
@@ -184,6 +200,30 @@ export function todayJst() {
 
 function monthParam(m) {
   return /^\d{4}-(0[1-9]|1[0-2])$/.test(m ?? "") ? m : todayJst().slice(0, 7);
+}
+
+function shiftMonth(month, delta) {
+  const [y, m] = month.split("-").map(Number);
+  const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+  return d.toISOString().slice(0, 7);
+}
+
+// 1か月分の集計。budget が無い月（アプリを使い始める前など）は予算 null。
+// day を渡すと、各月の1日〜day日までの費目別合計（途中の月を前月の同じ時期と比べる用）も返す
+function monthReport(month, budget, expenses, day) {
+  const spent = {};
+  const spentToDay = day ? {} : undefined;
+  for (const e of expenses) {
+    spent[e.categoryId] = (spent[e.categoryId] ?? 0) + e.amount;
+    if (day && Number(String(e.date ?? "").slice(8, 10)) <= day) spentToDay[e.categoryId] = (spentToDay[e.categoryId] ?? 0) + e.amount;
+  }
+  return {
+    month,
+    count: expenses.length,
+    budget: budget ? Object.fromEntries(budget.categories.map((c) => [c.id, c.budget])) : null,
+    spent,
+    ...(day ? { spentToDay } : {}),
+  };
 }
 
 function prevMonth(month) {

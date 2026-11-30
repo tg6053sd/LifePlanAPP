@@ -172,3 +172,23 @@ test("窓口が無いリージョン（接続エラー）も飛ばして次の�
   assert.equal(tried.length, 2);
   assert.equal(r.total, 100);
 });
+
+test("月次レポート: 6か月分の費目別合計と予算、途中の月は同じ日までの合計も返す", async () => {
+  const t = await login("husband");
+  const add = (amount, categoryId, date) => call("POST", "/api/expenses", { token: t, body: { amount, categoryId, date } });
+  await add(3000, "hobby", "2028-02-03");
+  await add(2000, "hobby", "2028-02-20");
+  await add(4000, "hobby", "2028-03-02");
+  await add(1000, "medical", "2028-03-25");
+  const r = await call("GET", "/api/report", { token: t, q: { m: "2028-03", d: "10" } });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.data.months.map((x) => x.month), ["2027-10", "2027-11", "2027-12", "2028-01", "2028-02", "2028-03"]);
+  const [feb, mar] = r.data.months.slice(-2);
+  assert.equal(feb.spent.hobby, 5000);
+  assert.equal(feb.spentToDay.hobby, 3000);
+  assert.equal(mar.spent.medical, 1000);
+  assert.equal(mar.spentToDay.medical, undefined);
+  assert.equal(mar.budget.food, r.data.categories.find((c) => c.id === "food").budget);
+  assert.equal(r.data.months[0].budget, null); // 予算を作っていない過去の月は null（勝手に作らない）
+  assert.equal((await call("GET", "/api/report", { q: { m: "2028-03" } })).status, 401);
+});

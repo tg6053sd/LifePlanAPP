@@ -137,7 +137,7 @@ details.fixed .row { display: flex; justify-content: space-between; padding: 6px
 
 nav.tabs {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 9; background: var(--card); border-top: 1px solid var(--line);
-  display: grid; grid-template-columns: repeat(3, 1fr); padding-bottom: env(safe-area-inset-bottom);
+  display: grid; grid-template-columns: repeat(4, 1fr); padding-bottom: env(safe-area-inset-bottom);
 }
 nav.tabs button { background: none; border: 0; padding: 10px 0 12px; font-size: 12px; color: var(--muted); display: grid; justify-items: center; gap: 2px; }
 nav.tabs button span { font-size: 20px; }
@@ -186,3 +186,48 @@ nav.tabs button[aria-current="page"] { color: var(--accent); font-weight: 700; }
 .receipt-btn.busy { opacity: 0.5; pointer-events: none; }
 .ocr-status { font-size: 13px; line-height: 1.5; color: var(--accent); background: var(--accent-soft); border-radius: 10px; padding: 8px 10px; }
 .ocr-status.over { color: var(--over); background: var(--over-soft, #fdecec); }
+
+/* ---- 月次レポート ---- */
+.summary .bar { position: relative; }
+.pace-mark { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--text); opacity: 0.55; }
+.kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+.kpis > div { background: var(--bg); border-radius: 12px; padding: 8px 10px; display: grid; gap: 0; }
+.kpis small { font-size: 12px; color: var(--muted); }
+.kpis strong { font-size: 18px; }
+.up { color: var(--over); }
+.down { color: var(--accent); }
+
+.trend { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; align-items: end; }
+.tcol { background: none; border: 0; padding: 4px 0; display: grid; justify-items: center; gap: 4px; border-radius: 10px; min-width: 0; }
+.tcol.sel { background: var(--accent-soft); }
+.tval { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.tcol.sel .tval { color: var(--text); font-weight: 700; }
+.tplot { position: relative; width: 100%; height: 120px; display: flex; justify-content: center; align-items: flex-end; }
+.tbar { display: block; width: 60%; max-width: 32px; min-height: 2px; background: var(--accent); border-radius: 4px 4px 0 0; opacity: 0.55; }
+.tcol.sel .tbar { opacity: 1; }
+.tbar.over { background: var(--over); }
+.tbud { position: absolute; left: 12%; right: 12%; height: 0; border-top: 2px dashed var(--text); opacity: 0.6; }
+.tlab { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.tlab em { font-style: normal; font-size: 10px; color: var(--over); font-weight: 700; margin-left: 2px; }
+.legend { font-size: 12px; margin: 8px 0 0; display: flex; align-items: center; gap: 6px; }
+.lg-bar { display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--accent); }
+.lg-bud { display: inline-block; width: 14px; border-top: 2px dashed var(--text); opacity: 0.6; margin-left: 10px; }
+
+.rhead, .rrow summary { display: grid; grid-template-columns: minmax(0, 1fr) auto 86px; gap: 4px 10px; align-items: center; }
+.rhead { font-size: 11px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+.rhead span:not(:first-child) { text-align: right; }
+.rrow { border-bottom: 1px solid var(--line); }
+.rrow:last-of-type { border-bottom: 0; }
+.rrow summary { list-style: none; padding: 10px 0 8px; cursor: pointer; }
+.rrow summary::-webkit-details-marker { display: none; }
+.rrow .nm { font-weight: 600; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rrow .amt { text-align: right; font-weight: 700; display: grid; line-height: 1.2; }
+.rrow .amt small { font-size: 11px; color: var(--muted); font-weight: 600; }
+.rrow .amt small.warn { color: var(--warn); }
+.rrow .amt small.over { color: var(--over); }
+.rrow .dl { text-align: right; font-size: 13px; font-weight: 600; }
+.rrow .bar.mini { grid-column: 1 / -1; height: 5px; margin-top: 0; }
+.spark { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; padding: 4px 0 12px; }
+.spark > span { display: grid; justify-items: center; grid-template-rows: 48px auto auto; align-items: end; font-size: 10px; color: var(--muted); }
+.spark i { display: block; width: 55%; max-width: 22px; min-height: 2px; background: var(--accent); opacity: 0.7; border-radius: 3px 3px 0 0; }
+.spark span:last-child i { opacity: 1; }

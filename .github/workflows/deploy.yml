@@ -118,8 +118,12 @@ jobs:
             exit 1
           }
 
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+
       - name: アプリのコードを更新
         run: |
+          npm ci --omit=dev
           npm run build
           aws lambda update-function-code --function-name kakeibo-app --zip-file fileb://dist/app.zip --output text --query LastUpdateStatus
           aws lambda wait function-updated --function-name kakeibo-app

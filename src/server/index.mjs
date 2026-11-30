@@ -4,7 +4,11 @@ import { readFileSync, readdirSync } from "node:fs";
 import { createStore } from "./store.mjs";
 import { DEFAULT_CATEGORIES, MEMBERS } from "./defaults.mjs";
 import { checkPasscode, issueToken, verifyToken } from "./auth.mjs";
-import { shopKey } from "../web/receipt-parse.mjs";
+import { shopKey, findDate } from "../web/receipt-parse.mjs";
+import { readReceiptImage } from "./ocr.mjs";
+
+// AIでのレシート読み取りは月にこの回数まで（1回 約1.5円 → 150回で約230円）
+const OCR_MONTHLY_LIMIT = Number(process.env.OCR_MONTHLY_LIMIT || 150);
 
 const store = createStore();
 
@@ -87,6 +91,29 @@ async function route(event) {
     const keys = new Set([shopKey(memo), shopKey(body.shop)].filter((k) => k.length >= 2));
     for (const key of keys) await store.learnRule(key, body.categoryId, me.id);
     return json(201, { month, expense: exp });
+  }
+
+  if (method === "POST" && path === "/api/receipt") {
+    const image = String(body.image ?? "");
+    const mediaType = ["image/jpeg", "image/png", "image/webp"].includes(body.mediaType) ? body.mediaType : null;
+    if (!mediaType || !image || image.length > 4_500_000 || !/^[A-Za-z0-9+/=]+$/.test(image)) throw new HttpError(400, "写真が読み込めませんでした");
+    const today = todayJst();
+    if (!(await store.countOcr(today.slice(0, 7), OCR_MONTHLY_LIMIT)))
+      throw new HttpError(429, `今月のAI読み取り回数（${OCR_MONTHLY_LIMIT}回）を使い切りました。iPhoneの中での読み取りに切り替えます`);
+    const budget = await budgetFor(today.slice(0, 7));
+    const categories = budget.categories.filter((c) => c.group !== "fixed");
+    let r;
+    try {
+      r = await readReceiptImage({ image, mediaType, categories, today });
+    } catch (err) {
+      console.error("receipt ocr failed", err?.status, err?.name, err?.message);
+      throw new HttpError(502, "AIでの読み取りに失敗しました");
+    }
+    const total = Number.isInteger(r.total) && r.total > 0 && r.total < 10_000_000 ? r.total : null;
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(r.date ?? "") ? findDate([r.date], today) : null;
+    const shop = String(r.store ?? "").trim().slice(0, 40);
+    const categoryId = categories.some((c) => c.id === r.categoryId) ? r.categoryId : null;
+    return json(200, { total, date, shop, categoryId, ai: true });
   }
 
   const del = path.match(/^\/api\/expenses\/([\w-]+)$/);

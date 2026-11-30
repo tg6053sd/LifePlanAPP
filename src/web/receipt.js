@@ -1,6 +1,7 @@
-// レシートの写真を iPhone の中で文字にする（Tesseract.js）。
-// 写真はサーバーにもAWSにも送らないので、通信料・AWS費用はかからない。
-// 初回だけ読み取り用のデータ（約5MB）をダウンロードし、2回目からは端末に保存したものを使う。
+// レシートの写真を読む。
+// 1) まずAI（サーバー経由でAmazon BedrockのClaude）で読む。写真は保存しない。
+// 2) AIが使えないとき（月の上限・通信エラーなど）は、iPhoneの中で文字にする（Tesseract.js、精度は下がる）。
+//    初回だけ読み取り用のデータ（約5MB）をダウンロードし、2回目からは端末に保存したものを使う。
 import { parseReceipt } from "/receipt-parse.mjs";
 
 const TESSERACT_URL = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
@@ -50,10 +51,38 @@ async function prepareImage(file) {
   return canvas;
 }
 
-export async function readReceipt(file, progress = () => {}) {
+// AIに送る写真: 長い辺1568px（これ以上大きくしても精度は変わらない）のJPEG
+async function photoForAi(file) {
+  const bmp = await createImageBitmap(file);
+  const scale = Math.min(1, 1568 / Math.max(bmp.width, bmp.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(bmp.width * scale);
+  canvas.height = Math.round(bmp.height * scale);
+  canvas.getContext("2d").drawImage(bmp, 0, 0, canvas.width, canvas.height);
+  bmp.close?.();
+  const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+  return { image: dataUrl.slice(dataUrl.indexOf(",") + 1), mediaType: "image/jpeg" };
+}
+
+async function readOnDevice(file, progress) {
   onProgress = progress;
   progress("写真を整えています", 0);
   const [worker, image] = await Promise.all([getWorker(), prepareImage(file)]);
   const { data } = await worker.recognize(image);
-  return parseReceipt(data.text);
+  return { ...parseReceipt(data.text), via: "device" };
+}
+
+// post: (path, body) => Promise<json>（ログイン済みのAPI呼び出し）
+export async function readReceipt(file, progress = () => {}, post) {
+  if (post) {
+    try {
+      progress("AIが読んでいます", 0.3);
+      const r = await post("/api/receipt", await photoForAi(file));
+      return { ...r, via: "ai" };
+    } catch (e) {
+      const r = await readOnDevice(file, progress);
+      return { ...r, note: `${e.message}。iPhoneの中で読み取りました（精度は下がります）` };
+    }
+  }
+  return readOnDevice(file, progress);
 }

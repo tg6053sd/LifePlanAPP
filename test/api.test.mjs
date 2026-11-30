@@ -2,8 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 process.env.APP_PASSCODE = "aikotoba";
+process.env.OCR_MONTHLY_LIMIT = "3";
 delete process.env.TABLE_NAME;
 const { handler } = await import("../src/server/index.mjs");
+const { setOcrClientForTest } = await import("../src/server/ocr.mjs");
 
 const call = async (method, path, { body, token, q } = {}) => {
   const r = await handler({
@@ -82,4 +84,42 @@ test("費目を選んで記録すると、メモの店名と費目を覚える�
   await add("social");
   rules = (await call("GET", "/api/month", { token: t, q: { m: "2026-12" } })).data.rules;
   assert.equal(rules.find((r) => r.key === "カフェことり").count, 2);
+});
+
+test("レシートをAIで読む（モデルへの依頼内容・結果の検査・失敗時・月の回数上限）", async () => {
+  const t = await login("wife");
+  let sent;
+  let reply = { total: 1399, date: "2026-11-28", store: "ライフ 流山おおたかの森店", categoryId: "food" };
+  setOcrClientForTest({
+    messages: {
+      create: async (req) => {
+        sent = req;
+        if (!reply) throw new Error("boom");
+        return { stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify(reply) }] };
+      },
+    },
+  });
+  const body = { image: Buffer.from("fake-jpeg").toString("base64"), mediaType: "image/jpeg" };
+  const r = await call("POST", "/api/receipt", { token: t, body });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.data, { total: 1399, date: "2026-11-28", shop: "ライフ 流山おおたかの森店", categoryId: "food", ai: true });
+  assert.equal(sent.model, "anthropic.claude-sonnet-5");
+  assert.equal(sent.messages[0].content[0].source.data, body.image);
+  // 費目は生活費の費目だけから選ばせる（固定費は選ばせない）
+  const ids = sent.output_config.format.schema.properties.categoryId.enum;
+  assert.ok(ids.includes("food") && !ids.includes("loan"));
+
+  // おかしな値（未来の日付・存在しない費目・負の金額）は使わない
+  reply = { total: -5, date: "2099-01-01", store: "", categoryId: "loan" };
+  const bad = await call("POST", "/api/receipt", { token: t, body });
+  assert.deepEqual(bad.data, { total: null, date: null, shop: "", categoryId: null, ai: true });
+
+  // AIの呼び出しが失敗したら 502（画面はiPhone内の読み取りに切り替える）
+  reply = null;
+  assert.equal((await call("POST", "/api/receipt", { token: t, body })).status, 502);
+
+  // 月の上限（テストでは3回）を超えたら断る
+  assert.equal((await call("POST", "/api/receipt", { token: t, body })).status, 429);
+  // 写真でないものは断る
+  assert.equal((await call("POST", "/api/receipt", { token: t, body: { image: "<script>", mediaType: "image/jpeg" } })).status, 400);
 });

@@ -302,8 +302,12 @@ function openAdd(categoryId) {
       <div class="cat-grid">${s.living
         .map((c) => `<button type="button" data-pick="${c.id}" aria-pressed="${c.id === selected}"><span>${c.icon}</span>${esc(c.name.split("・")[0])}</button>`)
         .join("")}</div>
+      <div class="memo-row">
+        <input type="text" id="memo" placeholder="メモ・お店（任意）" maxlength="100" enterkeyhint="done">
+        <button type="button" class="memo-clear" id="memo-clear" aria-label="メモを消す" hidden>✕</button>
+      </div>
       <div class="row2">
-        <input type="text" id="memo" placeholder="メモ（任意）" maxlength="100">
+        <label for="date" class="muted">日付</label>
         <input type="date" id="date" value="${defaultDate}">
       </div>
       <div class="keypad">${["1", "2", "3", "4", "5", "6", "7", "8", "9", "00", "0", "⌫"]
@@ -368,6 +372,16 @@ function openAdd(categoryId) {
     return `「${catName(g.categoryId)}」と判断しました`;
   };
 
+  // メモの ✕ ボタン（文字があるときだけ表示）
+  const syncClear = () => ($("#memo-clear", bg).hidden = !$("#memo", bg).value);
+  $("#memo", bg).addEventListener("input", syncClear);
+  $("#memo-clear", bg).addEventListener("click", () => {
+    $("#memo", bg).value = "";
+    ocrShop = "";
+    syncClear();
+    $("#memo", bg).focus();
+  });
+
   // メモ（店名）を入れたら、覚えている費目に自動で切り替える
   $("#memo", bg).addEventListener("change", (e) => {
     if (userPicked || ocrShop) return;
@@ -394,8 +408,10 @@ function openAdd(categoryId) {
         $("#date", bg).value = r.date;
         filled.push("日付");
       }
-      if (r.shop) {
+      // 店名はAIで読めたときだけメモに入れる（iPhone内の読み取りの店名は崩れやすいので入れない）
+      if (r.shop && r.via === "ai") {
         $("#memo", bg).value = r.shop;
+        syncClear();
         ocrShop = r.shop;
       }
       userPicked = false;

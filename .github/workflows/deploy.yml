@@ -75,7 +75,7 @@ jobs:
         run: |
           # 前回の作成に失敗して ROLLBACK_COMPLETE のまま残っていたら、消してから作り直す
           STATUS=$(aws cloudformation describe-stacks --stack-name kakeibo-app --query "Stacks[0].StackStatus" --output text 2>/dev/null || echo NONE)
-          if [ "$STATUS" = "ROLLBACK_COMPLETE" ]; then
+          if [ "$STATUS" = "ROLLBACK_COMPLETE" ] || [ "$STATUS" = "ROLLBACK_FAILED" ]; then
             aws cloudformation delete-stack --stack-name kakeibo-app
             aws cloudformation wait stack-delete-complete --stack-name kakeibo-app
           fi

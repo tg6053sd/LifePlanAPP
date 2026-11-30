@@ -73,13 +73,15 @@ jobs:
 
       - name: AWS の土台を作成・更新（CloudFormation）
         run: |
-          # 前回の作成に失敗して ROLLBACK_COMPLETE のまま残っていたら、消してから作り直す
+          # 前回の作成に失敗して残ったスタック（作りかけ・ロールバック済み）は、消してから作り直す
           STATUS=$(aws cloudformation describe-stacks --stack-name kakeibo-app --query "Stacks[0].StackStatus" --output text 2>/dev/null || echo NONE)
-          if [ "$STATUS" = "ROLLBACK_COMPLETE" ] || [ "$STATUS" = "ROLLBACK_FAILED" ]; then
-            aws cloudformation delete-stack --stack-name kakeibo-app
-            aws cloudformation wait stack-delete-complete --stack-name kakeibo-app
-            STATUS=NONE
-          fi
+          echo "今のスタックの状態: $STATUS"
+          case "$STATUS" in
+            ROLLBACK_COMPLETE|ROLLBACK_FAILED|REVIEW_IN_PROGRESS|CREATE_FAILED|DELETE_FAILED)
+              aws cloudformation delete-stack --stack-name kakeibo-app
+              aws cloudformation wait stack-delete-complete --stack-name kakeibo-app
+              STATUS=NONE ;;
+          esac
           # スタックが無いのに、前回の失敗で残ったものがあると作れないので片付ける
           if [ "$STATUS" = "NONE" ]; then
             if aws dynamodb describe-table --table-name kakeibo-data >/dev/null 2>&1; then
@@ -94,6 +96,11 @@ jobs:
               fi
             fi
             aws logs delete-log-group --log-group-name /aws/lambda/kakeibo-app 2>/dev/null && echo "残っていたロググループを削除しました" || true
+            aws lambda delete-function --function-name kakeibo-app 2>/dev/null && echo "残っていた関数を削除しました" || true
+            if aws iam get-role --role-name kakeibo-app-function >/dev/null 2>&1; then
+              aws iam delete-role-policy --role-name kakeibo-app-function --policy-name app 2>/dev/null || true
+              aws iam delete-role --role-name kakeibo-app-function && echo "残っていたロールを削除しました" || true
+            fi
           fi
           aws cloudformation deploy \
             --stack-name kakeibo-app \
@@ -104,7 +111,9 @@ jobs:
           || {
             echo "::group::失敗の理由（CloudFormation のイベント）"
             aws cloudformation describe-stack-events --stack-name kakeibo-app \
-              --query "StackEvents[?contains(ResourceStatus, 'FAILED')].[LogicalResourceId, ResourceStatusReason]" --output text | head -20
+              --query "StackEvents[?contains(ResourceStatus, 'FAILED')].[LogicalResourceId, ResourceStatusReason]" --output text | head -20 || true
+            CS=$(aws cloudformation list-change-sets --stack-name kakeibo-app --query "Summaries[0].ChangeSetId" --output text 2>/dev/null || true)
+            [ -n "$CS" ] && [ "$CS" != "None" ] && aws cloudformation describe-events --change-set-name "$CS" --output text 2>/dev/null | head -20 || true
             echo "::endgroup::"
             exit 1
           }

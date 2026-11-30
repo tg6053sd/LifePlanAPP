@@ -50,8 +50,8 @@ Resources:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
               StringLike:
-                # main ブランチからのデプロイだけを許可
-                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepo}:ref:refs/heads/main
+                # このリポジトリからのデプロイだけを許可
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepo}:*
       Policies:
         - PolicyName: deploy-kakeibo
           PolicyDocument:

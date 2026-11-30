@@ -153,7 +153,7 @@ jobs:
           EVENT=$(jq -cn --arg t "$TOKEN" --arg img "$IMG" '{rawPath:"/api/receipt",requestContext:{http:{method:"POST"}},headers:{authorization:("Bearer "+$t)},body:({image:$img,mediaType:"image/jpeg"}|tojson)}')
           START=$(($(date +%s) * 1000))
           RES=$(call "$EVENT")
-          echo "見本レシートの結果（正解: 1399円・2026-11-28・ライフ 流山おおたかの森店・food）"
+          echo "見本レシートの結果（正解: 1399円・2026-11-28・ライフ 流山おおたかの森店・food/食料品）"
           echo "$RES" | jq -r '"status=\(.statusCode) \(.body)"'
           sleep 5
           aws logs filter-log-events --log-group-name /aws/lambda/kakeibo-app --start-time "$START" --filter-pattern '?"ocr model" ?"ocr models"' --query 'events[].message' --output text | head -40

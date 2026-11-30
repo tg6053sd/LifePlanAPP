@@ -1,0 +1,102 @@
+// 分類（大項目）と費目（中項目）。マネーフォワードの家計簿と同じ名前・順番にそろえる
+// （出典: サカイさんの家計簿Excel「予算」シート。帰省・税金・ガソリン・高速・立替払い・おこずかい は Excel で追加された費目）。
+// 画面（ブラウザ）とサーバー（Node）の両方から使うので、DOM には触らない。
+//
+// データの形
+//   支出:   { categoryId: 分類のid, subId: 費目の名前（MFの中項目そのまま）, payment: 支払方法のid, ... }
+//   予算:   BUDGET.categories の生活費の行は「分類」ごと（id = 分類のid）。固定費の行は今までどおり別の行。
+//           v: 2 が付いていれば新しい形（付いていなければ migrateBudget で直す）
+//
+// id は以前の費目のidをそのまま使う（既存の支出・予算・学習がそのまま使える）。
+// 以前の「おこづかい(allowance)」は、Excel と同じく「現金・カード > おこずかい」に移す。
+
+export const CATEGORY_TREE = [
+  { id: "food", name: "食費", icon: "🍙", main: "食料品", subs: ["食費", "食料品", "外食", "朝ご飯", "昼ご飯", "夜ご飯", "カフェ", "その他食費"] },
+  { id: "daily", name: "日用品", icon: "🧻", main: "日用品", subs: ["日用品", "子育て用品", "ドラッグストア", "おこづかい", "ペット用品", "タバコ", "その他日用品"] },
+  { id: "hobby", name: "趣味・娯楽", icon: "⛳", main: "その他趣味・娯楽", subs: ["アウトドア", "ゴルフ", "スポーツ", "映画・音楽・ゲーム", "本", "旅行", "秘密の趣味", "その他趣味・娯楽"] },
+  { id: "social", name: "交際費", icon: "🎁", main: "交際費", subs: ["交際費", "飲み会", "プレゼント代", "冠婚葬祭", "その他交際費"] },
+  { id: "transport", name: "交通費", icon: "🚃", main: "電車", subs: ["交通費", "電車", "バス", "タクシー", "飛行機", "その他交通費", "帰省"] },
+  { id: "clothes", name: "衣服・美容", icon: "👕", main: "衣服", subs: ["衣服", "クリーニング", "美容院・理髪", "化粧品", "アクセサリー", "その他衣服・美容"] },
+  { id: "medical", name: "健康・医療", icon: "💊", main: "医療費", subs: ["フィットネス", "ボディケア", "医療費", "薬", "その他健康・医療"] },
+  { id: "car", name: "自動車", icon: "🚗", main: "ガソリン", subs: ["自動車ローン", "道路料金", "ガソリン", "駐車場", "車両", "車検・整備", "自動車保険", "その他自動車", "税金", "ガソリン・高速"] },
+  { id: "education", name: "教養・教育", icon: "📚", main: "書籍", subs: ["書籍", "新聞・雑誌", "習いごと", "学費", "塾", "その他教養・教育"] },
+  { id: "special", name: "特別な支出", icon: "✨", main: "その他特別な支出", subs: ["家具・家電", "住宅・リフォーム", "その他特別な支出", "立替払い"] },
+  { id: "cash", name: "現金・カード", icon: "👛", main: "おこずかい", subs: ["ATM引き出し", "カード引き落とし", "電子マネー", "使途不明金", "その他現金・カード", "おこずかい"] },
+  { id: "utility", name: "水道・光熱費", icon: "💡", main: "電気代", subs: ["光熱費", "電気代", "ガス・灯油代", "水道代", "その他水道・光熱費"] },
+  { id: "phone", name: "通信費", icon: "📱", main: "携帯電話", subs: ["携帯電話", "固定電話", "インターネット", "放送視聴料", "情報サービス", "宅配便・運送", "その他通信費"] },
+  { id: "housing", name: "住宅", icon: "🏠", main: "その他住宅", subs: ["住宅", "家賃・地代", "ローン返済", "管理費・積立金", "地震・火災保険", "その他住宅"] },
+  { id: "tax", name: "税・社会保障", icon: "🧾", main: "その他税・社会保障", subs: ["所得税・住民税", "年金保険料", "健康保険", "その他税・社会保障"] },
+  { id: "insure", name: "保険", icon: "🛡️", main: "生命保険", subs: ["生命保険", "医療保険", "その他保険"] },
+  { id: "other", name: "その他", icon: "📦", main: "雑費", subs: ["仕送り", "事業経費", "事業原価", "事業投資", "寄付金", "雑費", "奨学金", "積立NISA・投信"] },
+];
+
+export const PAYMENTS = [
+  { id: "card", name: "カード", icon: "💳", label: "クレジットカード" },
+  { id: "cash", name: "現金", icon: "💴", label: "現金" },
+  { id: "emoney", name: "電子マネー", icon: "📲", label: "電子マネー・QR（Suica・PayPayなど）" },
+  { id: "bank", name: "口座", icon: "🏦", label: "口座引き落とし・振込" },
+];
+
+const BY_ID = Object.fromEntries(CATEGORY_TREE.map((c) => [c.id, c]));
+export const categoryOf = (id) => BY_ID[id] ?? null;
+export const isSub = (categoryId, subId) => Boolean(BY_ID[categoryId]?.subs.includes(subId));
+export const defaultSub = (categoryId) => BY_ID[categoryId]?.main ?? null;
+export const isPayment = (id) => PAYMENTS.some((p) => p.id === id);
+export const paymentOf = (id) => PAYMENTS.find((p) => p.id === id) ?? null;
+
+// ---------------- 以前の形（費目1階層）からの移行 ----------------
+// 書き込みはしない純粋な関数。サーバーの予算の読み込み・レポートの集計どちらからも呼べる。
+
+// 以前の費目id → 新しい分類id と、その分類で使う費目
+const OLD_TO_NEW = { allowance: { categoryId: "cash", subId: "おこずかい" } };
+
+/** 支出1件を新しい形に（すでに新しい形ならそのまま返す） */
+export function migrateExpense(e) {
+  if (!e) return e;
+  const moved = OLD_TO_NEW[e.categoryId];
+  const categoryId = moved?.categoryId ?? e.categoryId;
+  const subId = isSub(categoryId, e.subId) ? e.subId : (moved?.subId ?? defaultSub(categoryId) ?? e.subId ?? null);
+  const payment = isPayment(e.payment) ? e.payment : null; // 以前の入力は支払方法が不明
+  if (categoryId === e.categoryId && subId === e.subId && payment === (e.payment ?? null)) return e;
+  return { ...e, categoryId, subId, payment };
+}
+
+/** 費目の学習1件を新しい形に */
+export function migrateRule(r) {
+  if (!r) return r;
+  const moved = OLD_TO_NEW[r.categoryId];
+  if (!moved && (r.subId == null || isSub(r.categoryId, r.subId))) return r;
+  const categoryId = moved?.categoryId ?? r.categoryId;
+  return { ...r, categoryId, subId: isSub(categoryId, r.subId) ? r.subId : (moved?.subId ?? null) };
+}
+
+// 新しい分類の行（予算0）
+const lineFor = (c, budget = 0, note = "") => ({ id: c.id, name: c.name, icon: c.icon, group: "living", budget, note });
+
+/**
+ * 予算を新しい形に。生活費の行を分類ごとにそろえ（名前・アイコンはMFに合わせる）、無い分類は予算0で足す。
+ * 固定費の行はそのまま。並びは「生活費（MFの順）→ 固定費（今までの順）」。
+ */
+export function migrateBudget(budget) {
+  if (!budget || budget.v === 2) return budget;
+  const old = budget.categories ?? [];
+  const living = new Map();
+  for (const l of old.filter((x) => x.group !== "fixed")) {
+    const id = OLD_TO_NEW[l.id]?.categoryId ?? l.id;
+    const prev = living.get(id);
+    // おこづかいを「現金・カード」に移すときは、予算を足し合わせる
+    living.set(id, prev ? { ...prev, budget: prev.budget + l.budget, note: [prev.note, l.note || l.name].filter(Boolean).join("・") } : { ...l, id, note: l.note || (l.id !== id ? l.name : "") });
+  }
+  const lines = CATEGORY_TREE.map((c) => {
+    const l = living.get(c.id);
+    living.delete(c.id);
+    return lineFor(c, l?.budget ?? 0, l?.note ?? "");
+  });
+  // 分類に無い生活費の行（独自に足した行）は消さずに残す
+  return { ...budget, v: 2, categories: [...lines, ...living.values(), ...old.filter((x) => x.group === "fixed")] };
+}
+
+/** その月の予算と支出をまとめて新しい形に（予算と支出のどちらが古くても可） */
+export function migrateMonth(budget, expenses) {
+  return { budget: migrateBudget(budget), expenses: (expenses ?? []).map(migrateExpense) };
+}

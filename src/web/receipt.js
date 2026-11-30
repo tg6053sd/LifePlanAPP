@@ -2,7 +2,7 @@
 // 1) まずAI（サーバー経由でAmazon BedrockのClaude）で読む。写真は保存しない。
 // 2) AIが使えないとき（月の上限・通信エラーなど）は、iPhoneの中で文字にする（Tesseract.js、精度は下がる）。
 //    初回だけ読み取り用のデータ（約5MB）をダウンロードし、2回目からは端末に保存したものを使う。
-import { parseReceipt } from "/receipt-parse.mjs";
+import { parseReceipt, guessPayment } from "/receipt-parse.mjs";
 
 const TESSERACT_URL = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
 let workerPromise;
@@ -69,7 +69,7 @@ async function readOnDevice(file, progress) {
   progress("写真を整えています", 0);
   const [worker, image] = await Promise.all([getWorker(), prepareImage(file)]);
   const { data } = await worker.recognize(image);
-  return { ...parseReceipt(data.text), via: "device" };
+  return { ...parseReceipt(data.text), payment: guessPayment(data.text), via: "device" };
 }
 
 // post: (path, body) => Promise<json>（ログイン済みのAPI呼び出し）

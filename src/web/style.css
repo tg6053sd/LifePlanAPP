@@ -160,9 +160,10 @@ nav.tabs button[aria-current="page"] { color: var(--accent); font-weight: 700; }
 .after { text-align: right; font-size: 13px; color: var(--muted); margin-top: -8px; padding: 0 4px; }
 .after.warn { color: var(--warn); font-weight: 600; }
 .after.over { color: var(--over); font-weight: 700; }
-.cat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-.cat-grid button { border: 1.5px solid var(--line); background: var(--card); border-radius: 12px; padding: 6px 2px; font-size: 11px; font-weight: 600; display: grid; justify-items: center; line-height: 1.2; white-space: nowrap; overflow: hidden; }
-.cat-grid button span { font-size: 20px; }
+.cat-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; }
+.cat-grid[hidden], .sub-row[hidden] { display: none; }
+.cat-grid button { border: 1.5px solid var(--line); background: var(--card); border-radius: 12px; padding: 5px 1px; font-size: 10.5px; letter-spacing: -0.03em; font-weight: 600; display: grid; justify-items: center; line-height: 1.2; white-space: nowrap; overflow: hidden; }
+.cat-grid button span { font-size: 19px; }
 .cat-grid button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 .sheet .row2 { display: grid; grid-template-columns: auto 1fr; gap: 8px; align-items: center; font-size: 14px; }
 .sheet .row2 input { padding: 9px 12px; }
@@ -231,3 +232,27 @@ nav.tabs button[aria-current="page"] { color: var(--accent); font-weight: 700; }
 .spark > span { display: grid; justify-items: center; grid-template-rows: 48px auto auto; align-items: end; font-size: 10px; color: var(--muted); }
 .spark i { display: block; width: 55%; max-width: 22px; min-height: 2px; background: var(--accent); opacity: 0.7; border-radius: 3px 3px 0 0; }
 .spark span:last-child i { opacity: 1; }
+/* 費目（中項目）: 分類を選ぶと横一列に並ぶ。横にスクロールできる */
+.sub-row { display: flex; gap: 6px; overflow-x: auto; padding: 2px 0 4px; margin: -2px 0; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.sub-row::-webkit-scrollbar { display: none; }
+.sub-row button { flex: none; border: 1.5px solid var(--line); background: var(--card); border-radius: 999px; padding: 6px 12px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.sub-row button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.cat-grid .more { color: var(--muted); border-style: dashed; }
+/* 支払方法 */
+.pay-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.pay-row button { border: 1.5px solid var(--line); background: var(--card); border-radius: 10px; padding: 6px 2px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.pay-row button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.sub-name { color: var(--muted); font-weight: 500; font-size: 13px; }
+.pay-badge { display: inline-block; font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 6px; padding: 0 5px; margin-right: 6px; }
+/* レポート: 分類の中の費目、支払方法 */
+.subs { display: grid; gap: 0; padding: 0 0 6px 26px; }
+.srow { display: grid; grid-template-columns: minmax(0, 1fr) auto 86px; gap: 10px; font-size: 13px; padding: 4px 0; border-top: 1px dashed var(--line); }
+.srow > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.srow > span:not(:first-child) { text-align: right; }
+.prow { display: grid; grid-template-columns: minmax(0, 1fr) auto 86px; gap: 4px 10px; align-items: center; padding: 10px 0 8px; border-bottom: 1px solid var(--line); }
+.prow:last-child { border-bottom: 0; }
+.prow .nm { font-weight: 600; }
+.prow .amt { text-align: right; font-weight: 700; display: grid; line-height: 1.2; }
+.prow .amt small { font-size: 11px; color: var(--muted); font-weight: 600; }
+.prow .dl { text-align: right; font-size: 13px; font-weight: 600; }
+.prow .bar.mini { grid-column: 1 / -1; height: 5px; margin-top: 0; }

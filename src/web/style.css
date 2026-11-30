@@ -164,8 +164,12 @@ nav.tabs button[aria-current="page"] { color: var(--accent); font-weight: 700; }
 .cat-grid button { border: 1.5px solid var(--line); background: var(--card); border-radius: 12px; padding: 6px 2px; font-size: 11px; font-weight: 600; display: grid; justify-items: center; line-height: 1.2; white-space: nowrap; overflow: hidden; }
 .cat-grid button span { font-size: 20px; }
 .cat-grid button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
-.sheet .row2 { display: grid; grid-template-columns: 1fr 140px; gap: 8px; }
+.sheet .row2 { display: grid; grid-template-columns: auto 1fr; gap: 8px; align-items: center; font-size: 14px; }
 .sheet .row2 input { padding: 9px 12px; }
+/* メモは1行まるごと使って広く。右端に ✕ ボタン */
+.memo-row { position: relative; }
+.memo-row input { width: 100%; box-sizing: border-box; padding: 12px 44px 12px 12px; font-size: 16px; }
+.memo-clear { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 32px; height: 32px; border: 0; border-radius: 50%; background: var(--line); color: var(--muted); font-size: 14px; line-height: 32px; padding: 0; }
 .keypad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .keypad button { border: 0; background: var(--card); border-radius: 12px; padding: 12px 0; font-size: 22px; font-weight: 600; box-shadow: var(--shadow); }
 .keypad button:active { background: var(--accent-soft); }

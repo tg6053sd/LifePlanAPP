@@ -153,3 +153,20 @@ test("Converse API の返答から JSON を取り出す（前後の文章や「1
     total: 1399, date: "2026-11-28", store: "ライフ", categoryId: "food",
   });
 });
+
+test("窓口が無いリージョン（接続エラー）も飛ばして次の候補を試す", async () => {
+  const { readReceiptImage } = await import("../src/server/ocr.mjs");
+  const tried = [];
+  setOcrClientForTest({
+    messages: {
+      create: async (req) => {
+        tried.push(req.model);
+        if (tried.length === 1) throw Object.assign(new Error("Connection error."), { name: "APIConnectionError" });
+        return { stop_reason: "end_turn", content: [{ type: "text", text: '{"total":100,"date":"","store":"","categoryId":""}' }] };
+      },
+    },
+  });
+  const r = await readReceiptImage({ image: "aGk=", mediaType: "image/jpeg", categories: [{ id: "food", name: "食費" }], today: "2026-11-30" });
+  assert.equal(tried.length, 2);
+  assert.equal(r.total, 100);
+});

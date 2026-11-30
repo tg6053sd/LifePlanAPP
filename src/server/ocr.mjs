@@ -1,38 +1,52 @@
 // レシートの写真を Claude（Amazon Bedrock）に読ませて、合計金額・日付・店名・費目を返す。
 // 写真は保存しない（読み取りに使うだけ）。費用の上限を守るため、月の回数に上限を設ける。
+// 呼び出し先は日本国内（東京 ap-northeast-1・大阪 ap-northeast-3）だけ。米国リージョンは使わない。
+//
+// 試す順番（「モデルが無い(404)・使えない(403)」ときだけ次へ進み、通ったものを覚えて使い続ける）
+//   1) Claude in Amazon Bedrock（Messages API）: 東京 → 大阪 × Sonnet 5 / Sonnet 5.5 / Haiku 5.5 / Haiku 4.5
+//   2) Bedrock の Converse API: 東京で使える「jp.」推論プロファイル（日本国内だけで処理）の Claude
+// 候補は環境変数 OCR_MODEL（「mantle:リージョン/モデルID」「converse:リージョン/モデルID」のカンマ区切り）で上書きできる。
 
-// モデルは環境変数で切り替えられる（infra/app.yaml の OCR_MODEL、カンマ区切りで候補を並べる）。
-// リージョンによって使えるモデルIDの形が違う（anthropic.〜 / global.anthropic.〜 / jp.anthropic.〜）ため、
-// 「モデルが無い(404)・使えない(403)」ときは次の候補を試し、通ったものを覚えて使い続ける。
-const DEFAULT_MODELS = [
-  "anthropic.claude-sonnet-5",
-  "global.anthropic.claude-sonnet-5",
-  "jp.anthropic.claude-sonnet-5",
-  "anthropic.claude-sonnet-5-5",
-  "global.anthropic.claude-sonnet-5-5",
-  "jp.anthropic.claude-sonnet-5-5",
-  "anthropic.claude-haiku-4-5",
-  "global.anthropic.claude-haiku-4-5",
-  "jp.anthropic.claude-haiku-4-5",
+const REGIONS = ["ap-northeast-1", "ap-northeast-3"];
+const MANTLE_MODELS = ["anthropic.claude-sonnet-5", "anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5", "anthropic.claude-haiku-4-5"];
+const CONVERSE_GUESSES = ["jp.anthropic.claude-sonnet-4-5-20250929-v1:0", "jp.anthropic.claude-haiku-4-5-20251001-v1:0"];
+
+const STATIC_CANDIDATES = [
+  ...REGIONS.flatMap((r) => MANTLE_MODELS.map((m) => `mantle:${r}/${m}`)),
+  ...CONVERSE_GUESSES.map((m) => `converse:ap-northeast-1/${m}`),
 ];
-export const OCR_MODELS = (process.env.OCR_MODEL ? process.env.OCR_MODEL.split(",") : DEFAULT_MODELS).map((m) => m.trim()).filter(Boolean);
+export const OCR_MODELS = (process.env.OCR_MODEL ? process.env.OCR_MODEL.split(",") : STATIC_CANDIDATES).map((m) => m.trim()).filter(Boolean);
 export const OCR_MODEL = OCR_MODELS[0];
 let workingModel = null;
 
-let client;
+const clients = {};
 let fakeClient = null;
-// テスト用: Bedrock の代わりに使う偽物
+// テスト用: Bedrock の代わりに使う偽物（messages.create を持つ）
 export function setOcrClientForTest(c) {
   fakeClient = c;
+  workingModel = null;
 }
 
-async function getClient() {
+async function mantleClient(region) {
   if (fakeClient) return fakeClient;
-  if (!client) {
+  if (!clients[`m:${region}`]) {
     const { AnthropicBedrockMantle } = await import("@anthropic-ai/bedrock-sdk");
-    client = new AnthropicBedrockMantle({ awsRegion: process.env.AWS_REGION || "ap-northeast-1", timeout: 50_000, maxRetries: 1 });
+    clients[`m:${region}`] = new AnthropicBedrockMantle({ awsRegion: region, timeout: 50_000, maxRetries: 1 });
   }
-  return client;
+  return clients[`m:${region}`];
+}
+
+async function runtimeClient(region) {
+  if (!clients[`r:${region}`]) {
+    const { BedrockRuntimeClient } = await import("@aws-sdk/client-bedrock-runtime");
+    clients[`r:${region}`] = new BedrockRuntimeClient({ region, maxAttempts: 2 });
+  }
+  return clients[`r:${region}`];
+}
+
+async function controlClient(region) {
+  const lib = await import("@aws-sdk/client-bedrock");
+  return { c: new lib.BedrockClient({ region }), lib };
 }
 
 const SCHEMA = (categoryIds) => ({
@@ -47,26 +61,60 @@ const SCHEMA = (categoryIds) => ({
   additionalProperties: false,
 });
 
+const SYSTEM =
+  "あなたは日本の家計簿アプリのレシート読み取り係です。写真のレシートから、実際に支払った合計金額（税込）、購入日、店名を正確に読み取ります。" +
+  "小計・お預り・お釣り・ポイント・税額は合計金額ではありません（「合計」「お買上計」「ご請求額」などの行の金額、またはクレジット・電子マネーでの支払額）。" +
+  "かすれた数字は、品目の金額の合計や税額との整合で確かめます。和暦は西暦に直します。店名はレシート上部のロゴや店舗名から読み、住所や電話番号は含めません。" +
+  "レシートでない写真や読めない項目は、空文字または0にします。";
+
+const userText = (categories, today) =>
+  `今日は ${today} です。このレシートを読み取ってください。\n費目は次の中から、買った物やお店から最も合うものを選んでください。\n` +
+  categories.map((x) => `- ${x.id}: ${x.name}${x.note ? `（${x.note}）` : ""}`).join("\n");
+
+const unavailable = (err) => {
+  const s = err?.status ?? err?.$metadata?.httpStatusCode;
+  return s === 404 || s === 403 || ["ResourceNotFoundException", "AccessDeniedException", "ValidationException"].includes(err?.name);
+};
+
 export async function readReceiptImage(args) {
-  const c = await getClient();
-  const candidates = workingModel ? [workingModel, ...OCR_MODELS.filter((m) => m !== workingModel)] : OCR_MODELS;
+  let candidates = workingModel ? [workingModel, ...OCR_MODELS.filter((m) => m !== workingModel)] : [...OCR_MODELS];
+  let discovered = false;
   let lastErr;
-  for (const model of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
     try {
-      const result = await readWith(c, model, args);
-      workingModel = model;
-      return { ...result, model };
+      const result = await readWith(candidate, args);
+      workingModel = candidate;
+      return { ...result, model: candidate };
     } catch (err) {
       lastErr = err;
-      if (err?.status !== 404 && err?.status !== 403) throw err;
-      console.error("ocr model unavailable", model, err.status, String(err.message).slice(0, 200));
+      if (!unavailable(err)) throw err;
+      console.error("ocr model unavailable", candidate, err?.status ?? err?.name, String(err?.message).slice(0, 600));
+    }
+    // 決め打ちの候補が尽きたら、東京で使える jp. 推論プロファイルを調べて追加で試す
+    if (i === candidates.length - 1 && !discovered && !fakeClient && !process.env.OCR_MODEL) {
+      discovered = true;
+      const extra = (await discoverJpProfiles()).map((id) => `converse:ap-northeast-1/${id}`).filter((c) => !candidates.includes(c));
+      candidates = [...candidates, ...extra];
     }
   }
+  if (!fakeClient) await logDiagnostics();
   throw lastErr;
 }
 
-async function readWith(c, model, { image, mediaType, categories, today }) {
-  const catList = categories.map((x) => `- ${x.id}: ${x.name}${x.note ? `（${x.note}）` : ""}`).join("\n");
+function parseCandidate(candidate) {
+  const m = candidate.match(/^(?:(mantle|converse):)?(?:([a-z]{2}-[a-z]+-\d)\/)?(.+)$/);
+  return { kind: m[1] ?? "mantle", region: m[2] ?? "ap-northeast-1", model: m[3] };
+}
+
+async function readWith(candidate, args) {
+  const { kind, region, model } = parseCandidate(candidate);
+  if (kind === "converse" && !fakeClient) return readWithConverse(region, model, args);
+  return readWithMantle(region, model, args);
+}
+
+async function readWithMantle(region, model, { image, mediaType, categories, today }) {
+  const c = await mantleClient(region);
   // Haiku 4.5 は adaptive thinking と effort に非対応
   const old = /haiku-4-5/.test(model);
   const response = await c.messages.create({
@@ -75,20 +123,13 @@ async function readWith(c, model, { image, mediaType, categories, today }) {
     // 少し考えさせると、合計と小計・お預りの取り違えや日付の読み違いが減る
     thinking: old ? { type: "disabled" } : { type: "adaptive" },
     output_config: { ...(old ? {} : { effort: "medium" }), format: { type: "json_schema", schema: SCHEMA(categories.map((x) => x.id)) } },
-    system:
-      "あなたは日本の家計簿アプリのレシート読み取り係です。写真のレシートから、実際に支払った合計金額（税込）、購入日、店名を正確に読み取ります。" +
-      "小計・お預り・お釣り・ポイント・税額は合計金額ではありません（「合計」「お買上計」「ご請求額」などの行の金額、またはクレジット・電子マネーでの支払額）。" +
-      "かすれた数字は、品目の金額の合計や税額との整合で確かめます。和暦は西暦に直します。店名はレシート上部のロゴや店舗名から読み、住所や電話番号は含めません。" +
-      "レシートでない写真や読めない項目は、空文字または0にします。",
+    system: SYSTEM,
     messages: [
       {
         role: "user",
         content: [
           { type: "image", source: { type: "base64", media_type: mediaType, data: image } },
-          {
-            type: "text",
-            text: `今日は ${today} です。このレシートを読み取ってください。\n費目は次の中から、買った物やお店から最も合うものを選んでください。\n${catList}`,
-          },
+          { type: "text", text: userText(categories, today) },
         ],
       },
     ],
@@ -96,4 +137,73 @@ async function readWith(c, model, { image, mediaType, categories, today }) {
   if (response.stop_reason === "refusal") return { total: 0, date: "", store: "", categoryId: "" };
   const text = response.content.find((b) => b.type === "text")?.text ?? "{}";
   return JSON.parse(text);
+}
+
+// Converse API（日本国内の推論プロファイル）。構造化出力の代わりに JSON だけを返すよう指示して読み取る
+async function readWithConverse(region, model, { image, mediaType, categories, today }) {
+  const c = await runtimeClient(region);
+  const { ConverseCommand } = await import("@aws-sdk/client-bedrock-runtime");
+  const format = mediaType.split("/")[1] === "jpg" ? "jpeg" : mediaType.split("/")[1];
+  const res = await c.send(
+    new ConverseCommand({
+      modelId: model,
+      system: [{ text: `${SYSTEM}\n答えは次の形のJSONだけで返してください: {"total": 整数, "date": "YYYY-MM-DD または空文字", "store": "店名または空文字", "categoryId": "費目idまたは空文字"}` }],
+      messages: [
+        {
+          role: "user",
+          content: [{ image: { format, source: { bytes: Buffer.from(image, "base64") } } }, { text: userText(categories, today) }],
+        },
+      ],
+      inferenceConfig: { maxTokens: 1024 },
+    })
+  );
+  const text = (res.output?.message?.content ?? []).map((b) => b.text ?? "").join("");
+  return parseLooseJson(text);
+}
+
+export function parseLooseJson(text) {
+  const json = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
+  const r = JSON.parse(json || "{}");
+  const total = Number.isInteger(r.total) ? r.total : Math.round(Number(String(r.total ?? "").replace(/[^\d]/g, "")) || 0);
+  return { total, date: String(r.date ?? ""), store: String(r.store ?? ""), categoryId: String(r.categoryId ?? "") };
+}
+
+// 東京で使える Claude の jp. 推論プロファイル（Sonnet → Haiku、新しいものから）
+async function discoverJpProfiles() {
+  try {
+    const { c, lib } = await controlClient("ap-northeast-1");
+    const r = await c.send(new lib.ListInferenceProfilesCommand({ maxResults: 100 }));
+    const ids = (r.inferenceProfileSummaries ?? []).map((p) => p.inferenceProfileId).filter((id) => /^jp\.anthropic\.claude/.test(id));
+    console.error("ocr models jp-profiles", JSON.stringify(ids));
+    const rank = (id) => (/sonnet/.test(id) ? 0 : /haiku/.test(id) ? 1 : 2);
+    return ids.sort((a, b) => rank(a) - rank(b) || (a < b ? 1 : -1));
+  } catch (err) {
+    console.error("ocr models list failed", "profiles", err?.name, String(err?.message).slice(0, 300));
+    return [];
+  }
+}
+
+// どの候補も使えなかったとき、原因調査用にアカウントの状態を記録する
+async function logDiagnostics() {
+  try {
+    const { c, lib } = await controlClient("ap-northeast-1");
+    const fm = await c.send(new lib.ListFoundationModelsCommand({ byProvider: "Anthropic" }));
+    console.error("ocr models listed", "ap-northeast-1", JSON.stringify((fm.modelSummaries ?? []).map((m) => m.modelId)));
+    try {
+      const uc = await c.send(new lib.GetUseCaseForModelAccessCommand({}));
+      console.error("ocr models usecase", uc.formData ? "submitted" : "none");
+    } catch (err) {
+      console.error("ocr models usecase", err?.name, String(err?.message).slice(0, 200));
+    }
+    for (const id of ["anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-sonnet-4-5-20250929-v1:0"]) {
+      try {
+        const a = await c.send(new lib.GetFoundationModelAvailabilityCommand({ modelId: id }));
+        console.error("ocr models availability", id, JSON.stringify({ agreement: a.agreementAvailability, auth: a.authorizationStatus, entitlement: a.entitlementAvailability, region: a.regionAvailability }));
+      } catch (err) {
+        console.error("ocr models availability", id, err?.name, String(err?.message).slice(0, 200));
+      }
+    }
+  } catch (err) {
+    console.error("ocr models list failed", "control", err?.name, String(err?.message).slice(0, 300));
+  }
 }

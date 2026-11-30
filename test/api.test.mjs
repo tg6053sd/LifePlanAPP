@@ -102,7 +102,7 @@ test("レシートをAIで読む（モデルへの依頼内容・結果の検査
   const body = { image: Buffer.from("fake-jpeg").toString("base64"), mediaType: "image/jpeg" };
   const r = await call("POST", "/api/receipt", { token: t, body });
   assert.equal(r.status, 200);
-  assert.deepEqual(r.data, { total: 1399, date: "2026-11-28", shop: "ライフ 流山おおたかの森店", categoryId: "food", ai: true, model: "anthropic.claude-sonnet-5" });
+  assert.deepEqual(r.data, { total: 1399, date: "2026-11-28", shop: "ライフ 流山おおたかの森店", categoryId: "food", ai: true, model: "mantle:ap-northeast-1/anthropic.claude-sonnet-5" });
   assert.equal(sent.model, "anthropic.claude-sonnet-5");
   assert.equal(sent.messages[0].content[0].source.data, body.image);
   // 費目は生活費の費目だけから選ばせる（固定費は選ばせない）
@@ -112,7 +112,7 @@ test("レシートをAIで読む（モデルへの依頼内容・結果の検査
   // おかしな値（未来の日付・存在しない費目・負の金額）は使わない
   reply = { total: -5, date: "2099-01-01", store: "", categoryId: "loan" };
   const bad = await call("POST", "/api/receipt", { token: t, body });
-  assert.deepEqual(bad.data, { total: null, date: null, shop: "", categoryId: null, ai: true, model: "anthropic.claude-sonnet-5" });
+  assert.deepEqual(bad.data, { total: null, date: null, shop: "", categoryId: null, ai: true, model: "mantle:ap-northeast-1/anthropic.claude-sonnet-5" });
 
   // AIの呼び出しが失敗したら 502（画面はiPhone内の読み取りに切り替える）
   reply = null;
@@ -131,7 +131,7 @@ test("モデルIDが無い(404)ときは次の候補を試し、通ったもの�
     messages: {
       create: async (req) => {
         tried.push(req.model);
-        if (!req.model.startsWith("jp.")) throw Object.assign(new Error("does not exist"), { status: 404 });
+        if (req.model !== "anthropic.claude-haiku-5-5") throw Object.assign(new Error("does not exist"), { status: 404 });
         assert.ok(req.thinking.type === "adaptive" && req.output_config.effort === "medium");
         return { stop_reason: "end_turn", content: [{ type: "text", text: '{"total":100,"date":"","store":"","categoryId":""}' }] };
       },
@@ -139,10 +139,17 @@ test("モデルIDが無い(404)ときは次の候補を試し、通ったもの�
   });
   const args = { image: "aGk=", mediaType: "image/jpeg", categories: [{ id: "food", name: "食費" }], today: "2026-11-30" };
   const r = await readReceiptImage(args);
-  assert.equal(r.model, "jp.anthropic.claude-sonnet-5");
-  assert.deepEqual(tried, ["anthropic.claude-sonnet-5", "global.anthropic.claude-sonnet-5", "jp.anthropic.claude-sonnet-5"]);
+  assert.equal(r.model, "mantle:ap-northeast-1/anthropic.claude-haiku-5-5");
+  assert.deepEqual(tried, ["anthropic.claude-sonnet-5", "anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5"]);
   // 2回目からは通ったモデルだけを使う
   tried.length = 0;
   await readReceiptImage(args);
-  assert.deepEqual(tried, ["jp.anthropic.claude-sonnet-5"]);
+  assert.deepEqual(tried, ["anthropic.claude-haiku-5-5"]);
+});
+
+test("Converse API の返答から JSON を取り出す（前後の文章や「1,399円」の形も許す）", async () => {
+  const { parseLooseJson } = await import("../src/server/ocr.mjs");
+  assert.deepEqual(parseLooseJson('読み取り結果です。\n{"total": "1,399円", "date": "2026-11-28", "store": "ライフ", "categoryId": "food"}\n以上'), {
+    total: 1399, date: "2026-11-28", store: "ライフ", categoryId: "food",
+  });
 });

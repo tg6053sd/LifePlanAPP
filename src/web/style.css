@@ -176,3 +176,9 @@ nav.tabs button[aria-current="page"] { color: var(--accent); font-weight: 700; }
   animation: up 0.18s ease-out;
 }
 .toast.over { background: var(--over); color: #fff; }
+
+/* レシート読み取り */
+.receipt-btn { display: block; text-align: center; border: 1.5px dashed var(--accent); color: var(--accent); background: var(--accent-soft); border-radius: 12px; padding: 9px; font-weight: 700; font-size: 15px; cursor: pointer; }
+.receipt-btn.busy { opacity: 0.5; pointer-events: none; }
+.ocr-status { font-size: 13px; line-height: 1.5; color: var(--accent); background: var(--accent-soft); border-radius: 10px; padding: 8px 10px; }
+.ocr-status.over { color: var(--over); background: var(--over-soft, #fdecec); }

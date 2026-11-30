@@ -1,6 +1,6 @@
 // オフラインでも画面がすぐ開くように、画面のファイルだけキャッシュする（データは毎回サーバーから）
-const CACHE = "kakeibo-v2";
-const SHELL = ["/", "/app.js", "/style.css", "/manifest.webmanifest", "/icon-192.png"];
+const CACHE = "kakeibo-v3";
+const SHELL = ["/", "/app.js", "/receipt-parse.mjs", "/receipt.js", "/style.css", "/manifest.webmanifest", "/icon-192.png"];
 
 self.addEventListener("install", (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener("activate", (e) =>

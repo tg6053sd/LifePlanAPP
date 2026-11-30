@@ -4,6 +4,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { createStore } from "./store.mjs";
 import { DEFAULT_CATEGORIES, MEMBERS } from "./defaults.mjs";
 import { checkPasscode, issueToken, verifyToken } from "./auth.mjs";
+import { shopKey } from "../web/receipt-parse.mjs";
 
 const store = createStore();
 
@@ -12,6 +13,7 @@ const WEB_DIR = new URL("../web/", import.meta.url);
 const TYPES = {
   html: "text/html; charset=utf-8",
   js: "text/javascript; charset=utf-8",
+  mjs: "text/javascript; charset=utf-8",
   css: "text/css; charset=utf-8",
   webmanifest: "application/manifest+json",
   png: "image/png",
@@ -68,8 +70,8 @@ async function route(event) {
 
   if (method === "GET" && path === "/api/month") {
     const month = monthParam(q.m);
-    const [budget, expenses] = await Promise.all([budgetFor(month), store.listExpenses(month)]);
-    return json(200, { month, me, members: Object.values(MEMBERS), budget, expenses });
+    const [budget, expenses, rules] = await Promise.all([budgetFor(month), store.listExpenses(month), store.listRules()]);
+    return json(200, { month, me, members: Object.values(MEMBERS), budget, expenses, rules });
   }
 
   if (method === "POST" && path === "/api/expenses") {
@@ -81,6 +83,9 @@ async function route(event) {
     if (!budget.categories.some((c) => c.id === body.categoryId)) throw new HttpError(400, "費目を選んでください");
     const memo = String(body.memo ?? "").slice(0, 100);
     const exp = await store.addExpense(month, { amount, categoryId: body.categoryId, memo, date, by: me.id });
+    // 費目の学習: メモ（店名）とレシートで読んだ店名を、選んだ費目と結びつけて覚える
+    const keys = new Set([shopKey(memo), shopKey(body.shop)].filter((k) => k.length >= 2));
+    for (const key of keys) await store.learnRule(key, body.categoryId, me.id);
     return json(201, { month, expense: exp });
   }
 

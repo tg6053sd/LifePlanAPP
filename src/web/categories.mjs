@@ -141,7 +141,7 @@ const DEFAULT_KINDS = {
  * 消した分類・費目は deleted を付けて残す（過去の支出の名前を出すため。入力の選択肢には出さない）。
  */
 export function defaultTree() {
-  return {
+  return pruneTree({
     v: 1,
     cats: CATEGORY_TREE.map((c) => ({
       id: c.id,
@@ -150,7 +150,47 @@ export function defaultTree() {
       main: c.main,
       subs: c.subs.map((n) => ({ id: n, name: n, kind: DEFAULT_KINDS[`${c.id}/${n}`] ?? "living" })),
     })),
-  };
+  });
+}
+
+// 家計簿Excelの「予実」（2026年1〜10月）で実績が無かった費目（2026-12-01 サカイさんの依頼で入力の一覧から外す）。
+// ただし予算を立てている費目（帰省・車検・整備・自動車保険・自動車の税金）と、固定資産税は残す。
+// 消すときは deleted を付けるだけなので、過去の支出の名前は出るし、設定画面からいつでも足し直せる。
+export const UNUSED_SUBS = {
+  food: ["朝ご飯", "昼ご飯", "夜ご飯", "カフェ"],
+  daily: ["おこづかい", "タバコ", "その他日用品"],
+  hobby: ["アウトドア", "スポーツ", "本", "秘密の趣味"],
+  social: ["交際費", "冠婚葬祭", "その他交際費"],
+  transport: ["交通費", "バス", "飛行機", "その他交通費"],
+  clothes: ["アクセサリー", "その他衣服・美容"],
+  medical: ["フィットネス", "ボディケア", "薬", "その他健康・医療"],
+  car: ["自動車ローン", "その他自動車", "ガソリン・高速"],
+  education: ["新聞・雑誌", "塾", "その他教養・教育"],
+  special: ["住宅・リフォーム"],
+  cash: ["ATM引き出し", "カード引き落とし", "使途不明金", "その他現金・カード"],
+  utility: ["光熱費", "その他水道・光熱費"],
+  phone: ["固定電話", "宅配便・運送", "その他通信費"],
+  housing: ["住宅", "家賃・地代", "地震・火災保険", "その他住宅"],
+  tax: ["所得税・住民税", "年金保険料", "健康保険"],
+  insure: ["医療保険"],
+  other: ["仕送り", "事業経費", "事業原価", "雑費"],
+};
+
+/**
+ * 実績の無い費目を一覧から外す（1回だけ。pruned を付けて、その後に設定画面で足し直したものは消さない）。
+ * 名前を変えた費目・設定画面で足した費目はそのまま。分類の「いつもの費目」が消えたら、残った生活費の費目の先頭にする。
+ */
+export function pruneTree(tree) {
+  if (!tree?.cats || tree.pruned) return tree;
+  const cats = tree.cats.map((c) => {
+    const drop = new Set(UNUSED_SUBS[c.id] ?? []);
+    const subs = c.subs.map((x) => (drop.has(x.id) && x.name === x.id && !x.deleted ? { ...x, deleted: true } : x));
+    const live = subs.filter((x) => !x.deleted);
+    if (!live.length) return c; // 全部消えるなら触らない
+    const main = live.some((x) => x.id === c.main) ? c.main : (live.find((x) => x.kind === "living") ?? live[0]).id;
+    return { ...c, main, subs };
+  });
+  return { ...tree, pruned: true, cats };
 }
 
 /** 分類・費目の一覧から、引きやすい形を作る（画面とサーバーの両方で使う） */

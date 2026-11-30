@@ -357,12 +357,12 @@ test("分類・費目の追加・名前の変更・区分の変更・削除（�
   const me = await login("husband");
   const wife = await login("wife");
   const { data } = await call("GET", "/api/month", { token: me, q: { m: "2029-09" } });
-  const old = await call("POST", "/api/expenses", { token: wife, body: { amount: 700, categoryId: "daily", subId: "タバコ", date: "2029-09-01" } });
+  const old = await call("POST", "/api/expenses", { token: wife, body: { amount: 700, categoryId: "daily", subId: "ドラッグストア", date: "2029-09-01" } });
   const cats = structuredClone(data.tree.cats);
   const food = cats.find((c) => c.id === "food");
   food.subs.find((x) => x.id === "外食").name = "レストラン";
   const daily = cats.find((c) => c.id === "daily");
-  daily.subs = daily.subs.filter((x) => x.id !== "タバコ"); // 削除
+  daily.subs = daily.subs.filter((x) => x.id !== "ドラッグストア"); // 削除
   cats.find((c) => c.id === "tax").subs.push({ name: "ふるさと納税", kind: "special" }); // 追加
   cats.find((c) => c.id === "hobby").subs.find((x) => x.id === "ゴルフ").kind = "special"; // 区分の変更
   cats.push({ name: "ペット", icon: "🐶", subs: [{ name: "フード", kind: "living" }, { name: "病院", kind: "special" }] }); // 分類の追加
@@ -377,7 +377,7 @@ test("分類・費目の追加・名前の変更・区分の変更・削除（�
   const tree = r.data.tree;
   const by = (id) => tree.cats.find((c) => c.id === id);
   assert.equal(by("food").subs.find((x) => x.id === "外食").name, "レストラン"); // id はそのまま
-  assert.equal(by("daily").subs.find((x) => x.id === "タバコ").deleted, true); // 消した費目は残る
+  assert.equal(by("daily").subs.find((x) => x.id === "ドラッグストア").deleted, true); // 消した費目は残る
   assert.equal(by("insure").deleted, true);
   const furusato = by("tax").subs.find((x) => x.name === "ふるさと納税");
   assert.ok(furusato.id.startsWith("n-"));
@@ -385,7 +385,7 @@ test("分類・費目の追加・名前の変更・区分の変更・削除（�
   assert.ok(pet.id.startsWith("c-"));
 
   // 消した費目には入力できない。足した分類・費目には入力できる
-  assert.equal((await call("POST", "/api/expenses", { token: wife, body: { amount: 100, categoryId: "daily", subId: "タバコ", date: "2029-09-02" } })).status, 400);
+  assert.equal((await call("POST", "/api/expenses", { token: wife, body: { amount: 100, categoryId: "daily", subId: "ドラッグストア", date: "2029-09-02" } })).status, 400);
   assert.equal((await call("POST", "/api/expenses", { token: wife, body: { amount: 100, categoryId: "insure", date: "2029-09-02" } })).status, 400);
   const p1 = await call("POST", "/api/expenses", { token: wife, body: { amount: 3000, categoryId: pet.id, date: "2029-09-02" } });
   assert.equal(p1.status, 201);
@@ -398,7 +398,7 @@ test("分類・費目の追加・名前の変更・区分の変更・削除（�
   const lines = m.data.budget.categories;
   assert.ok(lines.some((l) => l.id === pet.id && l.group === "living"));
   assert.ok(!lines.some((l) => l.id === "insure"));
-  assert.ok(m.data.expenses.some((e) => e.id === old.data.expense.id && e.subId === "タバコ"));
+  assert.ok(m.data.expenses.some((e) => e.id === old.data.expense.id && e.subId === "ドラッグストア"));
   // レポート: ペットの病院・ふるさと納税は臨時費、ペットのフードは生活費
   const rep = await call("GET", "/api/report", { token: wife, q: { m: "2029-09" } });
   const sep = rep.data.months.at(-1);
@@ -410,10 +410,10 @@ test("分類・費目の追加・名前の変更・区分の変更・削除（�
   const { categoryChoices } = await import("../src/server/ocr.mjs");
   const { treeIndex } = await import("../src/web/categories.mjs");
   const values = categoryChoices(treeIndex(tree).cats).map((x) => x.value);
-  assert.ok(values.includes(`${pet.id}/${pet.subs[0].id}`) && !values.includes("daily/タバコ") && !values.some((v) => v.startsWith("insure/")));
+  assert.ok(values.includes(`${pet.id}/${pet.subs[0].id}`) && !values.includes("daily/ドラッグストア") && !values.some((v) => v.startsWith("insure/")));
 
   // 元に戻す（ほかのテストに影響しないように）: 消した分類・費目も、送れば戻せる
-  const restore = structuredClone(tree.cats).map((c) => ({ ...c, deleted: false, subs: c.subs.map((x) => ({ ...x, deleted: false })) }));
+  const restore = structuredClone(tree.cats).map((c) => ({ ...c, deleted: false, subs: c.subs.map((x) => ({ ...x, deleted: x.id === "ドラッグストア" ? false : x.deleted })) }));
   assert.equal((await call("PUT", "/api/tree", { token: me, body: { tree: { cats: restore } } })).status, 200);
 });
 
@@ -428,4 +428,22 @@ test("固定費は追加・削除・区分の変更ができる（投資の行�
   const m = await call("GET", "/api/month", { token: me, q: { m: "2029-10" } });
   assert.ok(!m.data.budget.categories.some((c) => c.id === "proptax"));
   assert.equal(m.data.budget.categories.find((c) => c.id === "ideco").kind, "invest");
+});
+
+test("Excelの予実で実績の無い費目は入力の一覧に出さない（過去の支出の名前は残る・足し直せる）", async () => {
+  const { defaultTree, pruneTree, treeIndex } = await import("../src/web/categories.mjs");
+  const ix = treeIndex(defaultTree());
+  assert.ok(!ix.isSub("food", "朝ご飯") && !ix.isSub("daily", "タバコ") && !ix.isSub("other", "雑費"));
+  assert.ok(ix.isSub("food", "食料品") && ix.isSub("transport", "帰省") && ix.isSub("car", "車検・整備") && ix.isSub("tax", "固定資産税"));
+  assert.equal(ix.subName("daily", "タバコ"), "タバコ"); // 消した費目も名前は引ける
+  // いつもの費目が消えた分類は、残った費目に
+  assert.equal(ix.defaultSub("housing"), "ローン返済");
+  assert.equal(ix.defaultSub("other"), "寄付金");
+  // 一度整理した一覧は、あとで足し直した費目を消さない
+  const t = defaultTree();
+  t.cats.find((c) => c.id === "food").subs.find((x) => x.id === "カフェ").deleted = false;
+  assert.equal(pruneTree(t), t);
+  // 消した費目には入力できない
+  const wife = await login("wife");
+  assert.equal((await call("POST", "/api/expenses", { token: wife, body: { amount: 100, categoryId: "food", subId: "朝ご飯", date: "2026-12-02" } })).status, 400);
 });

@@ -343,3 +343,44 @@ select { border: 1.5px solid var(--line); background: var(--card); border-radius
 .sp-item summary > .num { margin-left: auto; }
 .fx-row { grid-template-columns: minmax(0, 1fr) 84px 68px 26px; gap: 5px; }
 .fx-row select { padding: 8px 2px; }
+
+/* ---- 支出の入力シート: 文字を大きく、操作を少なく ---- */
+.add-sheet { gap: 7px; font-size: 16px; padding-top: 6px; }
+.add-sheet .sheet-head strong { font-size: 17px; }
+.receipt-mini { justify-self: end; border: 1.5px solid var(--accent); color: var(--accent); background: var(--accent-soft); border-radius: 999px; padding: 6px 12px; font-weight: 700; font-size: 14px; cursor: pointer; }
+.receipt-mini.busy { opacity: 0.5; pointer-events: none; }
+.amount-box { display: grid; gap: 2px; }
+.add-sheet .amount { font-size: 40px; }
+.add-sheet .after { font-size: 15px; margin-top: 0; }
+.q-title { font-size: 15px; font-weight: 700; color: var(--muted); margin: -4px 0 -3px; }
+.quick-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.quick-grid button { position: relative; border: 2px solid var(--line); background: var(--card); border-radius: 14px; padding: 6px 2px 7px; display: grid; justify-items: center; align-content: center; gap: 1px; min-height: 56px; }
+.quick-grid .q-ic { font-size: 22px; line-height: 1.1; }
+.quick-grid .q-name { font-size: 14px; font-weight: 700; line-height: 1.15; word-break: keep-all; overflow-wrap: anywhere; }
+.quick-grid button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.quick-grid .kind-badge { position: absolute; top: 3px; right: 3px; margin: 0; font-size: 10px; }
+.quick-grid .q-more { border-style: dashed; color: var(--muted); }
+.opt-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.opt { border: 1.5px solid var(--line); background: var(--card); border-radius: 12px; padding: 8px 4px; font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: inherit; }
+.opt small { color: var(--muted); font-size: 11px; }
+.opt[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+.add-sheet .pay-row[hidden], .add-sheet .row2[hidden], .add-sheet .memo-row[hidden] { display: none; }
+.add-sheet .pay-row button { font-size: 14px; padding: 8px 2px; line-height: 1.3; }
+.add-sheet .row2 { font-size: 16px; }
+.add-sheet .keypad button { font-size: 26px; padding: 7px 0; }
+.save-big { font-size: 19px; padding: 13px; border-radius: 14px; position: sticky; bottom: 0; z-index: 1; box-shadow: 0 -6px 12px var(--bg); }
+.save-big:disabled { opacity: 1; background: var(--line); color: var(--muted); }
+/* ほかの費目を選ぶ画面（入力シートの上に重ねる） */
+.add-sheet[hidden] { display: none; }
+.picker { height: 92vh; align-content: start; gap: 6px; }
+.picker .sheet-head { position: sticky; top: -10px; background: var(--bg); padding: 6px 0; z-index: 1; }
+.picker .sheet-head .ghost { font-size: 17px; }
+.picker details { background: var(--card); border-radius: 12px; border: 1.5px solid var(--line); }
+.picker summary { list-style: none; display: flex; align-items: center; gap: 10px; padding: 12px 14px; font-size: 18px; font-weight: 700; cursor: pointer; }
+.picker summary::-webkit-details-marker { display: none; }
+.picker summary::after { content: "›"; margin-left: auto; color: var(--muted); transition: transform 0.15s; }
+.picker details[open] summary::after { transform: rotate(90deg); }
+.picker .q-ic { font-size: 24px; }
+.pick-subs { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; padding: 0 10px 12px; }
+.pick-subs button { border: 1.5px solid var(--line); background: var(--bg); border-radius: 12px; padding: 12px 6px; font-size: 16px; font-weight: 700; }
+.pick-subs button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }

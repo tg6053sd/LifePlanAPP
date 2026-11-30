@@ -114,7 +114,7 @@ async function route(event) {
     const date = /^\d{4}-\d{2}-\d{2}$/.test(r.date ?? "") ? findDate([r.date], today) : null;
     const shop = String(r.store ?? "").trim().slice(0, 40);
     const categoryId = categories.some((c) => c.id === r.categoryId) ? r.categoryId : null;
-    return json(200, { total, date, shop, categoryId, ai: true });
+    return json(200, { total, date, shop, categoryId, ai: true, model: r.model });
   }
 
   const del = path.match(/^\/api\/expenses\/([\w-]+)$/);

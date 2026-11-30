@@ -1,4 +1,5 @@
 // わが家の予算: 画面の処理（ビルド不要の素のJavaScript）
+import { guessCategory } from "/receipt-parse.mjs";
 const $ = (sel, el = document) => el.querySelector(sel);
 const app = $("#app");
 const yen = (n) => `¥${Math.round(n).toLocaleString("ja-JP")}`;
@@ -281,6 +282,8 @@ function openAdd(categoryId) {
   const thisMonth = todayJst().slice(0, 7) === state.month;
   const defaultDate = thisMonth ? todayJst() : `${state.month}-01`;
   let digits = "";
+  let userPicked = Boolean(categoryId); // 費目を自分で選んだら、自動判定で上書きしない
+  let ocrShop = "";
 
   // iPhoneのキーボードで画面が隠れないよう、金額は画面内のテンキーで入れる
   const bg = document.createElement("div");
@@ -292,6 +295,8 @@ function openAdd(categoryId) {
         <strong>支出を入れる</strong>
         <button class="ghost strong" id="save" disabled>記録</button>
       </div>
+      <label class="receipt-btn">📷 レシートで入力<input type="file" accept="image/*" id="receipt" hidden></label>
+      <div class="ocr-status" id="ocr-status" aria-live="polite" hidden></div>
       <div class="amount num" id="amount" aria-live="polite">¥0</div>
       <div class="after num" id="after"></div>
       <div class="cat-grid">${s.living
@@ -328,17 +333,81 @@ function openAdd(categoryId) {
       update();
     })
   );
+  const pick = (id) => {
+    selected = id;
+    bg.querySelectorAll("[data-pick]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.pick === id)));
+    update();
+  };
   bg.querySelectorAll("[data-pick]").forEach((b) =>
     b.addEventListener("click", () => {
-      selected = b.dataset.pick;
-      bg.querySelectorAll("[data-pick]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
-      update();
+      userPicked = true;
+      pick(b.dataset.pick);
+      if (ocrShop || $("#memo", bg).value) status("費目を直しました。次からこのお店はこの費目で入ります");
     })
   );
+  const status = (msg, bad = false) => {
+    const el = $("#ocr-status", bg);
+    el.hidden = !msg;
+    el.textContent = msg ?? "";
+    el.classList.toggle("over", bad);
+  };
+  const catName = (id) => s.living.find((c) => c.id === id)?.name ?? "";
+  const autoPick = (receipt) => {
+    const g = guessCategory(receipt, state.data.rules, s.living.map((c) => c.id));
+    if (!g) return "";
+    pick(g.categoryId);
+    return g.reason === "learned" ? `前回にならって「${catName(g.categoryId)}」にしました` : `「${catName(g.categoryId)}」と判断しました`;
+  };
+
+  // メモ（店名）を入れたら、覚えている費目に自動で切り替える
+  $("#memo", bg).addEventListener("change", (e) => {
+    if (userPicked || ocrShop) return;
+    const msg = autoPick({ shop: e.target.value, text: "" });
+    if (msg) status(msg);
+  });
+
+  // レシートの写真 → 金額・日付・店名・費目を自動入力
+  $("#receipt", bg).addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const btn = $(".receipt-btn", bg);
+    btn.classList.add("busy");
+    try {
+      const { readReceipt } = await import("/receipt.js");
+      const r = await readReceipt(file, (label, p) => status(`${label}… ${Math.round(p * 100)}%`));
+      const filled = [];
+      if (r.total) {
+        digits = String(r.total);
+        filled.push("金額");
+      }
+      if (r.date) {
+        $("#date", bg).value = r.date;
+        filled.push("日付");
+      }
+      if (r.shop) {
+        $("#memo", bg).value = r.shop;
+        ocrShop = r.shop;
+      }
+      userPicked = false;
+      const how = autoPick(r);
+      update();
+      status(
+        filled.length || how
+          ? `${filled.length ? `${filled.join("・")}を読み取りました。` : "金額が読めませんでした。テンキーで入れてください。"}${how ? `${how}。` : "費目を選んでください。"}違っていたら直してから「記録」を押してください`
+          : "うまく読めませんでした。明るい所でレシート全体を撮り直すか、手で入れてください",
+        !r.total
+      );
+    } catch (err) {
+      status(err.message || "読み取りに失敗しました", true);
+    } finally {
+      btn.classList.remove("busy");
+    }
+  });
   saveBtn.addEventListener("click", async () => {
     saveBtn.disabled = true;
     try {
-      const r = await api("/api/expenses", { method: "POST", body: { amount: Number(digits), categoryId: selected, memo: $("#memo", bg).value, date: $("#date", bg).value } });
+      const r = await api("/api/expenses", { method: "POST", body: { amount: Number(digits), categoryId: selected, memo: $("#memo", bg).value, date: $("#date", bg).value, shop: ocrShop } });
       save("lastCat", selected);
       close();
       state.month = r.month;

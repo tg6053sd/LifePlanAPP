@@ -3,6 +3,7 @@
 // テーブル設計（将来の家計簿機能も同じテーブルに足していける形）
 //   PK = "MONTH#2026-12"  SK = "BUDGET"                 … その月の予算（費目と金額）
 //   PK = "MONTH#2026-12"  SK = "EXP#<日時>#<id>"          … 支出1件
+//   PK = "RULES"          SK = "SHOP#<店名など>"            … 費目の学習（この店ならこの費目）
 import { randomUUID } from "node:crypto";
 
 export function createStore() {
@@ -30,6 +31,13 @@ export function memoryStore() {
       const e = newExpense(exp);
       items.set(k(pk(month), sk(e)), { data: e });
       return structuredClone(e);
+    },
+    async listRules() {
+      return [...items.entries()].filter(([key]) => key.startsWith("RULES|")).map(([, v]) => structuredClone(v.data));
+    },
+    async learnRule(key, categoryId, by) {
+      const prev = items.get(k("RULES", `SHOP#${key}`))?.data;
+      items.set(k("RULES", `SHOP#${key}`), { data: newRule(prev, key, categoryId, by) });
     },
     async deleteExpense(month, id) {
       for (const key of items.keys()) {
@@ -87,6 +95,25 @@ function dynamoStore(table) {
       await doc.send(new d.PutCommand({ TableName: table, Item: { PK: pk(month), SK: sk(e), data: e } }));
       return e;
     },
+    async listRules() {
+      const { doc, d } = await lib();
+      const out = [];
+      let ExclusiveStartKey;
+      do {
+        const r = await doc.send(
+          new d.QueryCommand({ TableName: table, KeyConditionExpression: "PK = :pk", ExpressionAttributeValues: { ":pk": "RULES" }, ExclusiveStartKey })
+        );
+        out.push(...r.Items.map((i) => i.data));
+        ExclusiveStartKey = r.LastEvaluatedKey;
+      } while (ExclusiveStartKey);
+      return out;
+    },
+    async learnRule(key, categoryId, by) {
+      const { doc, d } = await lib();
+      const Key = { PK: "RULES", SK: `SHOP#${key}` };
+      const prev = (await doc.send(new d.GetCommand({ TableName: table, Key }))).Item?.data;
+      await doc.send(new d.PutCommand({ TableName: table, Item: { ...Key, data: newRule(prev, key, categoryId, by) } }));
+    },
     async deleteExpense(month, id) {
       const { doc, d } = await lib();
       const list = await this.listExpenses(month);
@@ -103,4 +130,10 @@ const sk = (e) => `EXP#${e.createdAt}#${e.id}`;
 
 function newExpense({ amount, categoryId, memo, date, by }) {
   return { id: randomUUID().slice(0, 8), amount, categoryId, memo, date, by, createdAt: new Date().toISOString() };
+}
+
+// 同じ費目が続けば回数を増やし、別の費目に直されたら新しい費目に切り替える（最後に直した結果を優先）
+function newRule(prev, key, categoryId, by) {
+  const count = prev?.categoryId === categoryId ? (prev.count ?? 1) + 1 : 1;
+  return { key, categoryId, count, by, updatedAt: new Date().toISOString() };
 }

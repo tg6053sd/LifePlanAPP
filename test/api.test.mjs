@@ -65,3 +65,21 @@ test("予算の変更はパパだけ。翌月は前月の予算をコピー", as
   const feb = await call("GET", "/api/month", { token: wife, q: { m: "2027-02" } });
   assert.equal(feb.data.budget.categories.find((c) => c.id === "food").budget, 90000);
 });
+
+test("費目を選んで記録すると、メモの店名と費目を覚える（直したら新しい費目に）", async () => {
+  const t = await login("wife");
+  const add = (categoryId) =>
+    call("POST", "/api/expenses", { token: t, body: { amount: 500, categoryId, memo: "カフェ ことり", shop: "Cafe ことり 流山店", date: "2026-12-05" } });
+  await add("food");
+  let rules = (await call("GET", "/api/month", { token: t, q: { m: "2026-12" } })).data.rules;
+  assert.equal(rules.find((r) => r.key === "カフェことり").categoryId, "food");
+  assert.equal(rules.find((r) => r.key === "cafeことり流山店").categoryId, "food");
+  await add("social");
+  rules = (await call("GET", "/api/month", { token: t, q: { m: "2026-12" } })).data.rules;
+  const cafe = rules.find((r) => r.key === "カフェことり");
+  assert.equal(cafe.categoryId, "social");
+  assert.equal(cafe.count, 1);
+  await add("social");
+  rules = (await call("GET", "/api/month", { token: t, q: { m: "2026-12" } })).data.rules;
+  assert.equal(rules.find((r) => r.key === "カフェことり").count, 2);
+});

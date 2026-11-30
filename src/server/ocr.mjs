@@ -73,7 +73,8 @@ const userText = (categories, today) =>
 
 const unavailable = (err) => {
   const s = err?.status ?? err?.$metadata?.httpStatusCode;
-  return s === 404 || s === 403 || ["ResourceNotFoundException", "AccessDeniedException", "ValidationException"].includes(err?.name);
+  // 大阪には Messages API の窓口が無く、接続エラー（APIConnectionError）になる。これも「使えない」として次へ
+  return s === 404 || s === 403 || ["ResourceNotFoundException", "AccessDeniedException", "ValidationException", "APIConnectionError"].includes(err?.name) || err?.constructor?.name === "APIConnectionError";
 };
 
 export async function readReceiptImage(args) {

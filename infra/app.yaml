@@ -54,9 +54,13 @@ Resources:
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 # GetAtt を使うとデプロイ時に logs:DescribeLogGroups が必要になるので、ARN を組み立てる
                 Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/kakeibo-app:*
-              # レシートをAI（Amazon Bedrock の Claude）で読む。回数の上限はアプリ側で管理（OCR_MONTHLY_LIMIT）
+              # レシートをAI（Amazon Bedrock の Claude、日本国内のリージョンのみ）で読む。回数の上限はアプリ側で管理（OCR_MONTHLY_LIMIT）
               - Effect: Allow
-                Action: ["bedrock-mantle:*"]
+                Action: ["bedrock-mantle:*", bedrock:InvokeModel]
+                Resource: "*"
+              # 使えるモデルの調査（どれも使えなかったときにログへ記録）
+              - Effect: Allow
+                Action: [bedrock:ListInferenceProfiles, bedrock:ListFoundationModels, bedrock:GetFoundationModelAvailability, bedrock:GetUseCaseForModelAccess]
                 Resource: "*"
               # 初めてモデルを使うときに Bedrock が自動で行う利用登録に必要
               - Effect: Allow

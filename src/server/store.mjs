@@ -4,6 +4,7 @@
 //   PK = "MONTH#2026-12"  SK = "BUDGET"                 … その月の予算（費目と金額）
 //   PK = "MONTH#2026-12"  SK = "EXP#<日時>#<id>"          … 支出1件
 //   PK = "RULES"          SK = "SHOP#<店名など>"            … 費目の学習（この店ならこの費目）
+//   PK = "USAGE"          SK = "OCR#2026-12"                … その月のAI読み取り回数（費用の上限管理）
 import { randomUUID } from "node:crypto";
 
 export function createStore() {
@@ -38,6 +39,14 @@ export function memoryStore() {
     async learnRule(key, categoryId, by) {
       const prev = items.get(k("RULES", `SHOP#${key}`))?.data;
       items.set(k("RULES", `SHOP#${key}`), { data: newRule(prev, key, categoryId, by) });
+    },
+    // 上限未満なら1増やして true、上限に達していたら false
+    async countOcr(month, limit) {
+      const key = k("USAGE", `OCR#${month}`);
+      const n = items.get(key)?.data?.count ?? 0;
+      if (n >= limit) return false;
+      items.set(key, { data: { count: n + 1 } });
+      return true;
     },
     async deleteExpense(month, id) {
       for (const key of items.keys()) {
@@ -113,6 +122,25 @@ function dynamoStore(table) {
       const Key = { PK: "RULES", SK: `SHOP#${key}` };
       const prev = (await doc.send(new d.GetCommand({ TableName: table, Key }))).Item?.data;
       await doc.send(new d.PutCommand({ TableName: table, Item: { ...Key, data: newRule(prev, key, categoryId, by) } }));
+    },
+    async countOcr(month, limit) {
+      const { doc, d } = await lib();
+      try {
+        await doc.send(
+          new d.UpdateCommand({
+            TableName: table,
+            Key: { PK: "USAGE", SK: `OCR#${month}` },
+            UpdateExpression: "ADD #c :one",
+            ConditionExpression: "attribute_not_exists(#c) OR #c < :limit",
+            ExpressionAttributeNames: { "#c": "count" },
+            ExpressionAttributeValues: { ":one": 1, ":limit": limit },
+          })
+        );
+        return true;
+      } catch (e) {
+        if (e.name === "ConditionalCheckFailedException") return false;
+        throw e;
+      }
     },
     async deleteExpense(month, id) {
       const { doc, d } = await lib();

@@ -6,7 +6,12 @@
   "scripts": {
     "dev": "node scripts/dev-server.mjs",
     "test": "node --test test/*.test.mjs",
-    "build": "rm -rf dist && mkdir -p dist && cd src && zip -qr ../dist/app.zip server web"
+    "build": "rm -rf dist && mkdir -p dist && (cd src && zip -qr ../dist/app.zip server web) && zip -qr dist/app.zip node_modules -x '*.map' '*.d.ts' '*.d.mts' '*/src/*' '*.md'"
   },
-  "engines": { "node": ">=22" }
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@anthropic-ai/bedrock-sdk": "^1.1.3"
+  }
 }

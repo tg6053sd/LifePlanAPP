@@ -54,6 +54,14 @@ Resources:
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 # GetAtt を使うとデプロイ時に logs:DescribeLogGroups が必要になるので、ARN を組み立てる
                 Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/kakeibo-app:*
+              # レシートをAI（Amazon Bedrock の Claude）で読む。回数の上限はアプリ側で管理（OCR_MONTHLY_LIMIT）
+              - Effect: Allow
+                Action: ["bedrock-mantle:*"]
+                Resource: "*"
+              # 初めてモデルを使うときに Bedrock が自動で行う利用登録に必要
+              - Effect: Allow
+                Action: [aws-marketplace:ViewSubscriptions, aws-marketplace:Subscribe]
+                Resource: "*"
 
   Function:
     Type: AWS::Lambda::Function
@@ -62,14 +70,17 @@ Resources:
       Runtime: nodejs22.x
       Architectures: [arm64]
       Handler: server/index.handler
-      MemorySize: 256
-      Timeout: 10
+      MemorySize: 512
+      # AIでのレシート読み取りに数秒〜十数秒かかるため長め
+      Timeout: 30
       Role: !GetAtt FunctionRole.Arn
       LoggingConfig: { LogGroup: !Ref LogGroup }
       Environment:
         Variables:
           TABLE_NAME: !Ref Table
           APP_PASSCODE: !Ref Passcode
+          OCR_MODEL: anthropic.claude-sonnet-5
+          OCR_MONTHLY_LIMIT: "150"
       Code:
         # 本物のコードはデプロイ時に GitHub Actions が上書きする
         ZipFile: |

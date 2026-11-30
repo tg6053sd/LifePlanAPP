@@ -1,0 +1,62 @@
+// レシートの写真を Claude（Amazon Bedrock）に読ませて、合計金額・日付・店名・費目を返す。
+// 写真は保存しない（読み取りに使うだけ）。費用の上限を守るため、月の回数に上限を設ける。
+
+// モデルは環境変数で切り替えられる（infra/app.yaml の OcrModel）
+export const OCR_MODEL = process.env.OCR_MODEL || "anthropic.claude-sonnet-5";
+
+let client;
+let fakeClient = null;
+// テスト用: Bedrock の代わりに使う偽物
+export function setOcrClientForTest(c) {
+  fakeClient = c;
+}
+
+async function getClient() {
+  if (fakeClient) return fakeClient;
+  if (!client) {
+    const { AnthropicBedrockMantle } = await import("@anthropic-ai/bedrock-sdk");
+    client = new AnthropicBedrockMantle({ awsRegion: process.env.AWS_REGION || "ap-northeast-1", timeout: 25_000, maxRetries: 1 });
+  }
+  return client;
+}
+
+const SCHEMA = (categoryIds) => ({
+  type: "object",
+  properties: {
+    total: { type: "integer", description: "支払った合計金額（税込、円）。読めなければ 0" },
+    date: { type: "string", description: "購入日 YYYY-MM-DD。読めなければ空文字" },
+    store: { type: "string", description: "店名（チェーン名＋店舗名。例: ライフ 流山おおたかの森店）。読めなければ空文字" },
+    categoryId: { type: "string", enum: [...categoryIds, ""], description: "最も合う費目のid。判断できなければ空文字" },
+  },
+  required: ["total", "date", "store", "categoryId"],
+  additionalProperties: false,
+});
+
+export async function readReceiptImage({ image, mediaType, categories, today }) {
+  const c = await getClient();
+  const catList = categories.map((x) => `- ${x.id}: ${x.name}${x.note ? `（${x.note}）` : ""}`).join("\n");
+  const response = await c.messages.create({
+    model: OCR_MODEL,
+    max_tokens: 1024,
+    thinking: { type: "disabled" },
+    output_config: { format: { type: "json_schema", schema: SCHEMA(categories.map((x) => x.id)) } },
+    system:
+      "あなたは日本の家計簿アプリのレシート読み取り係です。写真のレシートから、実際に支払った合計金額（税込）、購入日、店名を正確に読み取ります。" +
+      "小計・お預り・お釣り・ポイント・税額は合計金額ではありません。和暦は西暦に直します。レシートでない写真や読めない項目は、空文字または0にします。",
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "image", source: { type: "base64", media_type: mediaType, data: image } },
+          {
+            type: "text",
+            text: `今日は ${today} です。このレシートを読み取ってください。\n費目は次の中から、買った物やお店から最も合うものを選んでください。\n${catList}`,
+          },
+        ],
+      },
+    ],
+  });
+  if (response.stop_reason === "refusal") return { total: 0, date: "", store: "", categoryId: "" };
+  const text = response.content.find((b) => b.type === "text")?.text ?? "{}";
+  return JSON.parse(text);
+}

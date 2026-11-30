@@ -352,11 +352,20 @@ function openAdd(categoryId) {
     el.classList.toggle("over", bad);
   };
   const catName = (id) => s.living.find((c) => c.id === id)?.name ?? "";
+  // 費目の決め方: 夫婦が直して覚えた店 → AIの判断 → よくある店の一覧
   const autoPick = (receipt) => {
     const g = guessCategory(receipt, state.data.rules, s.living.map((c) => c.id));
+    if (g?.reason === "learned") {
+      pick(g.categoryId);
+      return `前回にならって「${catName(g.categoryId)}」にしました`;
+    }
+    if (receipt.categoryId && s.living.some((c) => c.id === receipt.categoryId)) {
+      pick(receipt.categoryId);
+      return `AIが「${catName(receipt.categoryId)}」と判断しました`;
+    }
     if (!g) return "";
     pick(g.categoryId);
-    return g.reason === "learned" ? `前回にならって「${catName(g.categoryId)}」にしました` : `「${catName(g.categoryId)}」と判断しました`;
+    return `「${catName(g.categoryId)}」と判断しました`;
   };
 
   // メモ（店名）を入れたら、覚えている費目に自動で切り替える
@@ -375,7 +384,7 @@ function openAdd(categoryId) {
     btn.classList.add("busy");
     try {
       const { readReceipt } = await import("/receipt.js");
-      const r = await readReceipt(file, (label, p) => status(`${label}… ${Math.round(p * 100)}%`));
+      const r = await readReceipt(file, (label, p) => status(`${label}… ${Math.round(p * 100)}%`), (path, body) => api(path, { method: "POST", body }));
       const filled = [];
       if (r.total) {
         digits = String(r.total);
@@ -393,10 +402,11 @@ function openAdd(categoryId) {
       const how = autoPick(r);
       update();
       status(
-        filled.length || how
+        (r.note ? `${r.note}。` : "") +
+        (filled.length || how
           ? `${filled.length ? `${filled.join("・")}を読み取りました。` : "金額が読めませんでした。テンキーで入れてください。"}${how ? `${how}。` : "費目を選んでください。"}違っていたら直してから「記録」を押してください`
-          : "うまく読めませんでした。明るい所でレシート全体を撮り直すか、手で入れてください",
-        !r.total
+          : "うまく読めませんでした。明るい所でレシート全体を撮り直すか、手で入れてください"),
+        !r.total || Boolean(r.note)
       );
     } catch (err) {
       status(err.message || "読み取りに失敗しました", true);

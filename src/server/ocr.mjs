@@ -2,21 +2,21 @@
 // 写真は保存しない（読み取りに使うだけ）。費用の上限を守るため、月の回数に上限を設ける。
 // 呼び出し先は日本国内（東京 ap-northeast-1・大阪 ap-northeast-3）だけ。米国リージョンは使わない。
 //
-// 試す順番（「モデルが無い(404)・使えない(403)」ときだけ次へ進み、通ったものを覚えて使い続ける）
-//   1) Claude in Amazon Bedrock（Messages API）: 東京 → 大阪 × Sonnet 5 / Sonnet 5.5 / Haiku 5.5 / Haiku 4.5
-//   2) Bedrock の Converse API: 東京で使える「jp.」推論プロファイル（日本国内だけで処理）の Claude
-// 候補は環境変数 OCR_MODEL（「mantle:リージョン/モデルID」「converse:リージョン/モデルID」のカンマ区切り）で上書きできる。
+// 試す順番（「モデルが無い・使えない」ときだけ次へ進み、通ったものを覚えて使い続ける）
+//   1) 東京で使える「jp.」推論プロファイル（日本国内だけで処理）のうち Sonnet 系（賢い順）… ListInferenceProfiles で調べる
+//   2) 動作を確認済みの Claude Haiku 4.5（jp.）
+// ※ このアカウントでは Claude in Amazon Bedrock（Messages API）は使えなかった（Sonnet 5 は東京に無い・Haiku 4.5 は 403）ため、
+//    Converse API を使う（2026-11-30 の自動確認で確認）。
+// 候補は環境変数 OCR_MODEL（「converse:リージョン/モデルID」または「mantle:リージョン/モデルID」のカンマ区切り）で固定できる。
 
-const REGIONS = ["ap-northeast-1", "ap-northeast-3"];
-const MANTLE_MODELS = ["anthropic.claude-sonnet-5", "anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5", "anthropic.claude-haiku-4-5"];
-const CONVERSE_GUESSES = ["jp.anthropic.claude-sonnet-4-5-20250929-v1:0", "jp.anthropic.claude-haiku-4-5-20251001-v1:0"];
-
-const STATIC_CANDIDATES = [
-  ...REGIONS.flatMap((r) => MANTLE_MODELS.map((m) => `mantle:${r}/${m}`)),
-  ...CONVERSE_GUESSES.map((m) => `converse:ap-northeast-1/${m}`),
-];
-export const OCR_MODELS = (process.env.OCR_MODEL ? process.env.OCR_MODEL.split(",") : STATIC_CANDIDATES).map((m) => m.trim()).filter(Boolean);
+const KNOWN_GOOD = "converse:ap-northeast-1/jp.anthropic.claude-haiku-4-5-20251001-v1:0";
+let OCR_MODELS = (process.env.OCR_MODEL ? process.env.OCR_MODEL.split(",") : [KNOWN_GOOD]).map((m) => m.trim()).filter(Boolean);
 export const OCR_MODEL = OCR_MODELS[0];
+// テスト用: 候補を差し替える
+export function setOcrCandidatesForTest(list) {
+  OCR_MODELS = list;
+}
+const failed = new Set();
 let workingModel = null;
 
 const clients = {};
@@ -25,6 +25,7 @@ let fakeClient = null;
 export function setOcrClientForTest(c) {
   fakeClient = c;
   workingModel = null;
+  failed.clear();
 }
 
 async function mantleClient(region) {
@@ -78,11 +79,16 @@ const unavailable = (err) => {
 };
 
 export async function readReceiptImage(args) {
-  let candidates = workingModel ? [workingModel, ...OCR_MODELS.filter((m) => m !== workingModel)] : [...OCR_MODELS];
-  let discovered = false;
+  let candidates = workingModel ? [workingModel] : [...OCR_MODELS];
+  // 初回だけ、Haiku より賢い Sonnet 系の jp. プロファイルが使えるか調べて先に試す
+  if (!workingModel && !fakeClient && !process.env.OCR_MODEL) {
+    const sonnets = (await discoverJpProfiles()).filter((id) => /sonnet/.test(id)).map((id) => `converse:ap-northeast-1/${id}`);
+    candidates = [...sonnets, ...candidates];
+  }
+  candidates = [...new Set(candidates)].filter((c) => !failed.has(c));
+  if (workingModel && !candidates.includes(workingModel)) candidates = [...OCR_MODELS];
   let lastErr;
-  for (let i = 0; i < candidates.length; i++) {
-    const candidate = candidates[i];
+  for (const candidate of candidates) {
     try {
       const result = await readWith(candidate, args);
       workingModel = candidate;
@@ -90,17 +96,13 @@ export async function readReceiptImage(args) {
     } catch (err) {
       lastErr = err;
       if (!unavailable(err)) throw err;
+      failed.add(candidate);
+      if (workingModel === candidate) workingModel = null;
       console.error("ocr model unavailable", candidate, err?.status ?? err?.name, String(err?.message).slice(0, 600));
-    }
-    // 決め打ちの候補が尽きたら、東京で使える jp. 推論プロファイルを調べて追加で試す
-    if (i === candidates.length - 1 && !discovered && !fakeClient && !process.env.OCR_MODEL) {
-      discovered = true;
-      const extra = (await discoverJpProfiles()).map((id) => `converse:ap-northeast-1/${id}`).filter((c) => !candidates.includes(c));
-      candidates = [...candidates, ...extra];
     }
   }
   if (!fakeClient) await logDiagnostics();
-  throw lastErr;
+  throw lastErr ?? new Error("使えるAIモデルがありません");
 }
 
 function parseCandidate(candidate) {

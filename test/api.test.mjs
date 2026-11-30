@@ -102,8 +102,8 @@ test("レシートをAIで読む（モデルへの依頼内容・結果の検査
   const body = { image: Buffer.from("fake-jpeg").toString("base64"), mediaType: "image/jpeg" };
   const r = await call("POST", "/api/receipt", { token: t, body });
   assert.equal(r.status, 200);
-  assert.deepEqual(r.data, { total: 1399, date: "2026-11-28", shop: "ライフ 流山おおたかの森店", categoryId: "food", ai: true, model: "mantle:ap-northeast-1/anthropic.claude-sonnet-5" });
-  assert.equal(sent.model, "anthropic.claude-sonnet-5");
+  assert.deepEqual(r.data, { total: 1399, date: "2026-11-28", shop: "ライフ 流山おおたかの森店", categoryId: "food", ai: true, model: "converse:ap-northeast-1/jp.anthropic.claude-haiku-4-5-20251001-v1:0" });
+  assert.equal(sent.model, "jp.anthropic.claude-haiku-4-5-20251001-v1:0");
   assert.equal(sent.messages[0].content[0].source.data, body.image);
   // 費目は生活費の費目だけから選ばせる（固定費は選ばせない）
   const ids = sent.output_config.format.schema.properties.categoryId.enum;
@@ -112,7 +112,7 @@ test("レシートをAIで読む（モデルへの依頼内容・結果の検査
   // おかしな値（未来の日付・存在しない費目・負の金額）は使わない
   reply = { total: -5, date: "2099-01-01", store: "", categoryId: "loan" };
   const bad = await call("POST", "/api/receipt", { token: t, body });
-  assert.deepEqual(bad.data, { total: null, date: null, shop: "", categoryId: null, ai: true, model: "mantle:ap-northeast-1/anthropic.claude-sonnet-5" });
+  assert.deepEqual(bad.data, { total: null, date: null, shop: "", categoryId: null, ai: true, model: "converse:ap-northeast-1/jp.anthropic.claude-haiku-4-5-20251001-v1:0" });
 
   // AIの呼び出しが失敗したら 502（画面はiPhone内の読み取りに切り替える）
   reply = null;
@@ -125,7 +125,8 @@ test("レシートをAIで読む（モデルへの依頼内容・結果の検査
 });
 
 test("モデルIDが無い(404)ときは次の候補を試し、通ったものを使い続ける", async () => {
-  const { readReceiptImage } = await import("../src/server/ocr.mjs");
+  const { readReceiptImage, setOcrCandidatesForTest } = await import("../src/server/ocr.mjs");
+  setOcrCandidatesForTest(["mantle:ap-northeast-1/anthropic.claude-sonnet-5", "mantle:ap-northeast-1/anthropic.claude-sonnet-5-5", "mantle:ap-northeast-1/anthropic.claude-haiku-5-5"]);
   const tried = [];
   setOcrClientForTest({
     messages: {
@@ -155,7 +156,8 @@ test("Converse API の返答から JSON を取り出す（前後の文章や「1
 });
 
 test("窓口が無いリージョン（接続エラー）も飛ばして次の候補を試す", async () => {
-  const { readReceiptImage } = await import("../src/server/ocr.mjs");
+  const { readReceiptImage, setOcrCandidatesForTest } = await import("../src/server/ocr.mjs");
+  setOcrCandidatesForTest(["mantle:ap-northeast-3/a", "mantle:ap-northeast-1/b"]);
   const tried = [];
   setOcrClientForTest({
     messages: {

@@ -79,7 +79,6 @@ Resources:
         Variables:
           TABLE_NAME: !Ref Table
           APP_PASSCODE: !Ref Passcode
-          OCR_MODEL: anthropic.claude-sonnet-5
           OCR_MONTHLY_LIMIT: "120"
       Code:
         # 本物のコードはデプロイ時に GitHub Actions が上書きする

@@ -1,5 +1,6 @@
 // わが家の予算: 画面の処理（ビルド不要の素のJavaScript）
 import { guessCategory } from "/receipt-parse.mjs";
+import { PAYMENTS, categoryOf, defaultSub, isSub, isPayment, paymentOf } from "/categories.mjs";
 const $ = (sel, el = document) => el.querySelector(sel);
 const app = $("#app");
 const yen = (n) => `¥${Math.round(n).toLocaleString("ja-JP")}`;
@@ -161,8 +162,8 @@ function homeHtml(d) {
     ${over.length ? `<div class="alert over">⚠️ 予算オーバー: ${over.map((c) => `${esc(c.name)}（${yen(-c.rest)}超え）`).join("、")}</div>` : ""}
     ${warn.length ? `<div class="alert warn">もうすぐ予算: ${warn.map((c) => `${esc(c.name)}（残り${yen(c.rest)}）`).join("、")}</div>` : ""}
     <section class="card">
-      <h2>費目ごとの残り（タップで入力）</h2>
-      <div class="cats">${s.living.map(catHtml).join("")}</div>
+      <h2>分類ごとの残り（タップで入力）</h2>
+      <div class="cats">${s.living.filter((c) => c.budget > 0 || c.spent > 0).map(catHtml).join("")}</div>
     </section>
     <section class="card">
       <details class="fixed">
@@ -202,10 +203,11 @@ function listHtml(d) {
           const label = `${dt.getMonth() + 1}/${dt.getDate()}（${"日月火水木金土"[dt.getDay()]}）`;
           return `<div class="day">${label}</div>${list
             .map((e) => {
-              const c = cats[e.categoryId] ?? { icon: "❓", name: "削除された費目" };
+              const c = cats[e.categoryId] ?? { icon: "❓", name: "削除された分類" };
+              const pay = paymentOf(e.payment);
               return `<div class="exp">
                 <span class="ic">${c.icon}</span>
-                <div class="t"><div>${esc(c.name)}<span class="who-badge">${esc(names[e.by] ?? "")}</span></div><div>${esc(e.memo) || "&nbsp;"}</div></div>
+                <div class="t"><div>${esc(c.name)}${e.subId && e.subId !== c.name ? `<span class="sub-name"> › ${esc(e.subId)}</span>` : ""}<span class="who-badge">${esc(names[e.by] ?? "")}</span></div><div>${pay ? `<span class="pay-badge">${pay.icon}${esc(pay.name)}</span>` : ""}${esc(e.memo) || (pay ? "" : "&nbsp;")}</div></div>
                 <span class="amt num">${yen(e.amount)}</span>
                 <button class="del" data-del="${e.id}" aria-label="削除">✕</button>
               </div>`;
@@ -223,7 +225,7 @@ function budgetHtml(d) {
       <input id="b-${c.id}" data-id="${c.id}" inputmode="numeric" value="${c.budget}" ${d.me.admin ? "" : "disabled"}></div>`).join("");
   return `
     <section class="card">
-      <h2>生活費の予算</h2>
+      <h2>生活費の予算（分類ごと）</h2>
       ${rows(s.living)}
       <div class="total-row"><span>生活費 計</span><span class="num" id="total-living">${yen(s.livingBudget)}</span></div>
     </section>
@@ -279,6 +281,18 @@ function openAdd(categoryId) {
   const s = summarize(state.data);
   let selected = categoryId ?? load("lastCat") ?? s.living[0]?.id;
   if (!s.living.some((c) => c.id === selected)) selected = s.living[0]?.id;
+  // 費目（中項目）: 分類ごとに前回選んだもの → 分類のいつもの費目
+  const subFor = (cat) => {
+    const last = load(`lastSub:${cat}`);
+    return isSub(cat, last) ? last : defaultSub(cat);
+  };
+  let selectedSub = subFor(selected);
+  // 支払方法: 前回と同じ（初めてはカード）
+  let payment = isPayment(load("lastPay")) ? load("lastPay") : "card";
+  // 予算のある分類だけ最初に並べ、残りは「ほかの分類」で開く（スマホで画面が長くならないように）
+  const main = s.living.filter((c) => c.budget > 0 || c.spent > 0);
+  const more = s.living.filter((c) => !main.includes(c));
+  const catBtn = (c) => `<button type="button" data-pick="${c.id}" aria-pressed="${c.id === selected}"><span>${c.icon}</span>${esc(c.name)}</button>`;
   const thisMonth = todayJst().slice(0, 7) === state.month;
   const defaultDate = thisMonth ? todayJst() : `${state.month}-01`;
   let digits = "";
@@ -299,9 +313,10 @@ function openAdd(categoryId) {
       <div class="ocr-status" id="ocr-status" aria-live="polite" hidden></div>
       <div class="amount num" id="amount" aria-live="polite">¥0</div>
       <div class="after num" id="after"></div>
-      <div class="cat-grid">${s.living
-        .map((c) => `<button type="button" data-pick="${c.id}" aria-pressed="${c.id === selected}"><span>${c.icon}</span>${esc(c.name.split("・")[0])}</button>`)
-        .join("")}</div>
+      <div class="cat-grid">${main.map(catBtn).join("")}${more.length ? `<button type="button" class="more" id="more-cats" aria-expanded="false"><span>＋</span>ほかの分類</button>` : ""}</div>
+      <div class="cat-grid" id="more-grid" hidden>${more.map(catBtn).join("")}</div>
+      <div class="sub-row" id="sub-row" role="radiogroup" aria-label="費目"></div>
+      <div class="pay-row" role="radiogroup" aria-label="支払方法">${PAYMENTS.map((p) => `<button type="button" data-pay="${p.id}" aria-pressed="${p.id === payment}" title="${esc(p.label)}">${p.icon} ${esc(p.name)}</button>`).join("")}</div>
       <div class="memo-row">
         <input type="text" id="memo" placeholder="メモ・お店（任意）" maxlength="100" enterkeyhint="done">
         <button type="button" class="memo-clear" id="memo-clear" aria-label="メモを消す" hidden>✕</button>
@@ -337,11 +352,38 @@ function openAdd(categoryId) {
       update();
     })
   );
-  const pick = (id) => {
+  // 分類を選ぶと、その分類の費目が並ぶ（MFと同じ2段階）。費目は前回のものが選ばれた状態になる
+  const renderSubs = () => {
+    const subs = categoryOf(selected)?.subs ?? [];
+    const row = $("#sub-row", bg);
+    row.hidden = !subs.length;
+    row.innerHTML = subs.map((n) => `<button type="button" data-sub="${esc(n)}" aria-pressed="${n === selectedSub}">${esc(n)}</button>`).join("");
+    row.querySelectorAll("[data-sub]").forEach((b) =>
+      b.addEventListener("click", () => {
+        userPicked = true;
+        pickSub(b.dataset.sub);
+        if (ocrShop || $("#memo", bg).value) status("費目を直しました。次からこのお店はこの費目で入ります");
+      })
+    );
+    row.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "center" });
+  };
+  const pickSub = (name) => {
+    selectedSub = name;
+    $("#sub-row", bg).querySelectorAll("[data-sub]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.sub === name)));
+  };
+  const pick = (id, sub) => {
     selected = id;
+    selectedSub = isSub(id, sub) ? sub : subFor(id);
     bg.querySelectorAll("[data-pick]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.pick === id)));
+    if (more.some((c) => c.id === id)) showMore();
+    renderSubs();
     update();
   };
+  const showMore = () => {
+    $("#more-grid", bg).hidden = false;
+    $("#more-cats", bg)?.remove();
+  };
+  $("#more-cats", bg)?.addEventListener("click", showMore);
   bg.querySelectorAll("[data-pick]").forEach((b) =>
     b.addEventListener("click", () => {
       userPicked = true;
@@ -349,6 +391,11 @@ function openAdd(categoryId) {
       if (ocrShop || $("#memo", bg).value) status("費目を直しました。次からこのお店はこの費目で入ります");
     })
   );
+  const pickPay = (id) => {
+    payment = id;
+    bg.querySelectorAll("[data-pay]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.pay === id)));
+  };
+  bg.querySelectorAll("[data-pay]").forEach((b) => b.addEventListener("click", () => pickPay(b.dataset.pay)));
   const status = (msg, bad = false) => {
     const el = $("#ocr-status", bg);
     el.hidden = !msg;
@@ -356,20 +403,21 @@ function openAdd(categoryId) {
     el.classList.toggle("over", bad);
   };
   const catName = (id) => s.living.find((c) => c.id === id)?.name ?? "";
-  // 費目の決め方: 夫婦が直して覚えた店 → AIの判断 → よくある店の一覧
+  const label = () => (selectedSub && selectedSub !== catName(selected) ? `${catName(selected)} › ${selectedSub}` : catName(selected));
+  // 分類・費目の決め方: 夫婦が直して覚えた店 → AIの判断 → よくある店の一覧
   const autoPick = (receipt) => {
     const g = guessCategory(receipt, state.data.rules, s.living.map((c) => c.id));
     if (g?.reason === "learned") {
-      pick(g.categoryId);
-      return `前回にならって「${catName(g.categoryId)}」にしました`;
+      pick(g.categoryId, g.subId);
+      return `前回にならって「${label()}」にしました`;
     }
     if (receipt.categoryId && s.living.some((c) => c.id === receipt.categoryId)) {
-      pick(receipt.categoryId);
-      return `AIが「${catName(receipt.categoryId)}」と判断しました`;
+      pick(receipt.categoryId, receipt.subId);
+      return `AIが「${label()}」と判断しました`;
     }
     if (!g) return "";
-    pick(g.categoryId);
-    return `「${catName(g.categoryId)}」と判断しました`;
+    pick(g.categoryId, g.subId);
+    return `「${label()}」と判断しました`;
   };
 
   // メモの ✕ ボタン（文字があるときだけ表示）
@@ -408,6 +456,10 @@ function openAdd(categoryId) {
         $("#date", bg).value = r.date;
         filled.push("日付");
       }
+      if (isPayment(r.payment)) {
+        pickPay(r.payment);
+        filled.push("支払方法");
+      }
       // 店名はAIで読めたときだけメモに入れる（iPhone内の読み取りの店名は崩れやすいので入れない）
       if (r.shop && r.via === "ai") {
         $("#memo", bg).value = r.shop;
@@ -433,8 +485,13 @@ function openAdd(categoryId) {
   saveBtn.addEventListener("click", async () => {
     saveBtn.disabled = true;
     try {
-      const r = await api("/api/expenses", { method: "POST", body: { amount: Number(digits), categoryId: selected, memo: $("#memo", bg).value, date: $("#date", bg).value, shop: ocrShop } });
+      const r = await api("/api/expenses", {
+        method: "POST",
+        body: { amount: Number(digits), categoryId: selected, subId: selectedSub, payment, memo: $("#memo", bg).value, date: $("#date", bg).value, shop: ocrShop },
+      });
       save("lastCat", selected);
+      if (selectedSub) save(`lastSub:${selected}`, selectedSub);
+      save("lastPay", payment);
       close();
       state.month = r.month;
       await refresh();
@@ -445,6 +502,7 @@ function openAdd(categoryId) {
       saveBtn.disabled = false;
     }
   });
+  renderSubs();
   update();
 }
 

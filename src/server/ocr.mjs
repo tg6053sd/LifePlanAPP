@@ -1,4 +1,5 @@
 // レシートの写真を Claude（Amazon Bedrock）に読ませて、合計金額・日付・店名・費目を返す。
+// 費目は「分類/費目」（マネーフォワードの大項目/中項目）の組で選ばせ、支払方法（カード・現金など）も読む。
 // 写真は保存しない（読み取りに使うだけ）。費用の上限を守るため、月の回数に上限を設ける。
 // 呼び出し先は日本国内（東京 ap-northeast-1・大阪 ap-northeast-3）だけ。米国リージョンは使わない。
 //
@@ -8,6 +9,8 @@
 // ※ このアカウントでは Claude in Amazon Bedrock（Messages API）は使えなかった（Sonnet 5 は東京に無い・Haiku 4.5 は 403）ため、
 //    Converse API を使う（2026-11-30 の自動確認で確認）。
 // 候補は環境変数 OCR_MODEL（「converse:リージョン/モデルID」または「mantle:リージョン/モデルID」のカンマ区切り）で固定できる。
+
+import { categoryOf, PAYMENTS } from "../web/categories.mjs";
 
 const KNOWN_GOOD = "converse:ap-northeast-1/jp.anthropic.claude-haiku-4-5-20251001-v1:0";
 let OCR_MODELS = (process.env.OCR_MODEL ? process.env.OCR_MODEL.split(",") : [KNOWN_GOOD]).map((m) => m.trim()).filter(Boolean);
@@ -50,15 +53,21 @@ async function controlClient(region) {
   return { c: new lib.BedrockClient({ region }), lib };
 }
 
-const SCHEMA = (categoryIds) => ({
+// 選ばせる「分類/費目」の一覧（例: food/食料品）。ATM引き出しなど、レシートに出ないものは除く
+const NOT_ON_RECEIPT = new Set(["ATM引き出し", "カード引き落とし", "使途不明金", "おこずかい", "自動車ローン", "ローン返済", "積立NISA・投信"]);
+export const categoryChoices = (categories) =>
+  categories.flatMap((c) => (categoryOf(c.id)?.subs ?? []).filter((s) => !NOT_ON_RECEIPT.has(s)).map((s) => ({ value: `${c.id}/${s}`, label: `${categoryOf(c.id).name} > ${s}` })));
+
+const SCHEMA = (choices) => ({
   type: "object",
   properties: {
     total: { type: "integer", description: "支払った合計金額（税込、円）。読めなければ 0" },
     date: { type: "string", description: "購入日 YYYY-MM-DD。読めなければ空文字" },
     store: { type: "string", description: "店名（チェーン名＋店舗名。例: ライフ 流山おおたかの森店）。読めなければ空文字" },
-    categoryId: { type: "string", enum: [...categoryIds, ""], description: "最も合う費目のid。判断できなければ空文字" },
+    category: { type: "string", enum: [...choices, ""], description: "最も合う「分類/費目」。判断できなければ空文字" },
+    payment: { type: "string", enum: [...PAYMENTS.map((p) => p.id), ""], description: "支払方法。読み取れなければ空文字" },
   },
-  required: ["total", "date", "store", "categoryId"],
+  required: ["total", "date", "store", "category", "payment"],
   additionalProperties: false,
 });
 
@@ -69,8 +78,13 @@ const SYSTEM =
   "レシートでない写真や読めない項目は、空文字または0にします。";
 
 const userText = (categories, today) =>
-  `今日は ${today} です。このレシートを読み取ってください。\n費目は次の中から、買った物やお店から最も合うものを選んでください。\n` +
-  categories.map((x) => `- ${x.id}: ${x.name}${x.note ? `（${x.note}）` : ""}`).join("\n");
+  `今日は ${today} です。このレシートを読み取ってください。\n` +
+  `費目は次の「分類/費目」から、買った物やお店から最も合うものを1つ選んでください（左が答えに入れる値）。\n` +
+  categoryChoices(categories).map((x) => `- ${x.value}: ${x.label}`).join("\n") +
+  `\nこの家庭の付け方: スーパーの食材は food/食料品、レストラン・ファストフードは food/外食、コンビニやカフェは food/その他食費、` +
+  `ドラッグストアの日用品は daily/日用品、家電量販店や家具は special/家具・家電。` +
+  `\n支払方法は、レシートの「クレジット」「カード」「VISA」「iD」「QUICPay」「Apple Pay」等なら card、「お預り」「お釣り」「現金」なら cash、` +
+  `「Suica」「PASMO」「PayPay」「楽天ペイ」「nanaco」「WAON」「電子マネー」なら emoney、分からなければ空文字にしてください。`;
 
 const unavailable = (err) => {
   const s = err?.status ?? err?.$metadata?.httpStatusCode;
@@ -125,7 +139,7 @@ async function readWithMantle(region, model, { image, mediaType, categories, tod
     max_tokens: 8000,
     // 少し考えさせると、合計と小計・お預りの取り違えや日付の読み違いが減る
     thinking: old ? { type: "disabled" } : { type: "adaptive" },
-    output_config: { ...(old ? {} : { effort: "medium" }), format: { type: "json_schema", schema: SCHEMA(categories.map((x) => x.id)) } },
+    output_config: { ...(old ? {} : { effort: "medium" }), format: { type: "json_schema", schema: SCHEMA(categoryChoices(categories).map((x) => x.value)) } },
     system: SYSTEM,
     messages: [
       {
@@ -137,7 +151,7 @@ async function readWithMantle(region, model, { image, mediaType, categories, tod
       },
     ],
   });
-  if (response.stop_reason === "refusal") return { total: 0, date: "", store: "", categoryId: "" };
+  if (response.stop_reason === "refusal") return { total: 0, date: "", store: "", category: "", payment: "" };
   const text = response.content.find((b) => b.type === "text")?.text ?? "{}";
   return JSON.parse(text);
 }
@@ -150,7 +164,7 @@ async function readWithConverse(region, model, { image, mediaType, categories, t
   const res = await c.send(
     new ConverseCommand({
       modelId: model,
-      system: [{ text: `${SYSTEM}\n答えは次の形のJSONだけで返してください: {"total": 整数, "date": "YYYY-MM-DD または空文字", "store": "店名または空文字", "categoryId": "費目idまたは空文字"}` }],
+      system: [{ text: `${SYSTEM}\n答えは次の形のJSONだけで返してください: {"total": 整数, "date": "YYYY-MM-DD または空文字", "store": "店名または空文字", "category": "分類/費目 または空文字", "payment": "card・cash・emoney・bank または空文字"}` }],
       messages: [
         {
           role: "user",
@@ -168,7 +182,7 @@ export function parseLooseJson(text) {
   const json = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
   const r = JSON.parse(json || "{}");
   const total = Number.isInteger(r.total) ? r.total : Math.round(Number(String(r.total ?? "").replace(/[^\d]/g, "")) || 0);
-  return { total, date: String(r.date ?? ""), store: String(r.store ?? ""), categoryId: String(r.categoryId ?? "") };
+  return { total, date: String(r.date ?? ""), store: String(r.store ?? ""), category: String(r.category ?? ""), payment: String(r.payment ?? "") };
 }
 
 // 東京で使える Claude の jp. 推論プロファイル（Sonnet → Haiku、新しいものから）

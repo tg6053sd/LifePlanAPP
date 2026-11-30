@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseReceipt, guessCategory, shopKey } from "../src/web/receipt-parse.mjs";
+import { parseReceipt, guessCategory, guessPayment, shopKey } from "../src/web/receipt-parse.mjs";
 
 const ids = ["food", "daily", "hobby", "social", "transport", "clothes", "medical", "car", "education"];
 
@@ -24,14 +24,15 @@ test("スーパーのレシート: 合計・日付・店名を読む", () => {
   assert.equal(r.total, 1399);
   assert.equal(r.date, "2026-11-28");
   assert.equal(r.shop, "ライフ流山おおたかの森店");
-  assert.deepEqual(guessCategory(r, [], ids), { categoryId: "food", reason: "keyword" });
+  assert.deepEqual(guessCategory(r, [], ids), { categoryId: "food", subId: "食料品", reason: "keyword" });
+  assert.equal(guessPayment(life), "cash");
 });
 
 test("コンビニ: 「合計 3点 ¥1,234」から点数でなく金額をとる", () => {
   const r = parseReceipt("セブン-イレブン\n流山おおたかの森店\n2026/11/29 7:58\nおにぎり ¥150\n合計 3点 ¥1,234\nお預り ¥2,000", "2026-11-30");
   assert.equal(r.total, 1234);
   assert.equal(r.date, "2026-11-29");
-  assert.equal(guessCategory(r, [], ids).categoryId, "food");
+  assert.deepEqual(guessCategory(r, [], ids), { categoryId: "food", subId: "その他食費", reason: "keyword" });
 });
 
 test("合計の金額が次の行にある・全角数字・令和", () => {
@@ -54,8 +55,10 @@ test("未来の日付や読み間違いの日付は使わない", () => {
 
 test("学習した費目がよくある店の判定より優先される", () => {
   const r = parseReceipt(life, "2026-11-30");
-  const rules = [{ key: "ライフ", categoryId: "daily", count: 1 }];
-  assert.deepEqual(guessCategory(r, rules, ids), { categoryId: "daily", reason: "learned", key: "ライフ" });
+  const rules = [{ key: "ライフ", categoryId: "daily", subId: "子育て用品", count: 1 }];
+  assert.deepEqual(guessCategory(r, rules, ids), { categoryId: "daily", subId: "子育て用品", reason: "learned", key: "ライフ" });
+  // 費目を覚える前の学習（subId なし）は分類だけ
+  assert.equal(guessCategory(r, [{ key: "ライフ", categoryId: "daily" }], ids).subId, null);
   // 今は使っていない費目に覚えていたら無視
   assert.equal(guessCategory(r, [{ key: "ライフ", categoryId: "gone" }], ids).reason, "keyword");
   // メモだけ（手入力）でも判定できる
@@ -69,4 +72,11 @@ test("短い英字は単語として一致したときだけ（GU と GUITAR を
 
 test("shopKey は空白・記号・全角半角の違いをそろえる", () => {
   assert.equal(shopKey("ｾﾌﾞﾝ-イレブン　流山店"), shopKey("セブンイレブン流山店"));
+});
+
+test("支払方法をレシートの言葉から推測する", () => {
+  assert.equal(guessPayment("合計 ¥1,000\nクレジット ¥1,000\nVISA ****1234"), "card");
+  assert.equal(guessPayment("合計 ¥500\n交通系電子マネー ¥500\nSuica残高 ¥1,200"), "emoney");
+  assert.equal(guessPayment("合計 ¥800\nお預り ¥1,000\nお釣り ¥200"), "cash");
+  assert.equal(guessPayment("合計 ¥800"), null);
 });

@@ -4,13 +4,16 @@ import { readFileSync, readdirSync } from "node:fs";
 import { createStore } from "./store.mjs";
 import { DEFAULT_CATEGORIES, MEMBERS } from "./defaults.mjs";
 import { checkPasscode, issueToken, verifyToken } from "./auth.mjs";
-import { shopKey, findDate } from "../web/receipt-parse.mjs";
+import { shopKey, findDate, guessCategory } from "../web/receipt-parse.mjs";
 import { readReceiptImage } from "./ocr.mjs";
+import { categoryOf, isSub, defaultSub, isPayment, migrateBudget, migrateExpense, migrateRule } from "../web/categories.mjs";
 
 // AIでのレシート読み取りは月にこの回数まで（1回 約2.5円 → 120回で約300円）
 const OCR_MONTHLY_LIMIT = Number(process.env.OCR_MONTHLY_LIMIT || 120);
 
 const store = createStore();
+// テスト用: 古い形のデータを直接入れるため
+export const storeForTest = store;
 
 // ---- 画面のファイル（起動時に一度だけ読み込む） ----
 const WEB_DIR = new URL("../web/", import.meta.url);
@@ -74,8 +77,9 @@ async function route(event) {
 
   if (method === "GET" && path === "/api/month") {
     const month = monthParam(q.m);
-    const [budget, expenses, rules] = await Promise.all([budgetFor(month), store.listExpenses(month), store.listRules()]);
-    return json(200, { month, me, members: Object.values(MEMBERS), budget, expenses, rules });
+    const budget = await budgetFor(month); // 古い形の月なら、ここで予算と支出を新しい形に直す
+    const [expenses, rules] = await Promise.all([store.listExpenses(month), store.listRules()]);
+    return json(200, { month, me, members: Object.values(MEMBERS), budget, expenses: expenses.map(migrateExpense), rules: rules.map(migrateRule) });
   }
 
   if (method === "POST" && path === "/api/expenses") {
@@ -84,12 +88,19 @@ async function route(event) {
     const date = /^\d{4}-\d{2}-\d{2}$/.test(body.date ?? "") ? body.date : todayJst();
     const month = date.slice(0, 7);
     const budget = await budgetFor(month);
-    if (!budget.categories.some((c) => c.id === body.categoryId)) throw new HttpError(400, "費目を選んでください");
+    const categoryId = body.categoryId;
+    if (!budget.categories.some((c) => c.id === categoryId && c.group !== "fixed")) throw new HttpError(400, "分類を選んでください");
+    // 費目（中項目）は分類に属するものだけ。送られてこなければ分類のいつもの費目にする
+    let subId = body.subId ?? null;
+    if (subId != null && !isSub(categoryId, subId)) throw new HttpError(400, "費目を選び直してください");
+    subId ??= defaultSub(categoryId);
+    if (body.payment != null && !isPayment(body.payment)) throw new HttpError(400, "支払方法を選び直してください");
+    const payment = body.payment ?? null;
     const memo = String(body.memo ?? "").slice(0, 100);
-    const exp = await store.addExpense(month, { amount, categoryId: body.categoryId, memo, date, by: me.id });
-    // 費目の学習: メモ（店名）とレシートで読んだ店名を、選んだ費目と結びつけて覚える
+    const exp = await store.addExpense(month, { amount, categoryId, subId, payment, memo, date, by: me.id });
+    // 費目の学習: メモ（店名）とレシートで読んだ店名を、選んだ分類・費目と結びつけて覚える
     const keys = new Set([shopKey(memo), shopKey(body.shop)].filter((k) => k.length >= 2));
-    for (const key of keys) await store.learnRule(key, body.categoryId, me.id);
+    for (const key of keys) await store.learnRule(key, categoryId, subId, me.id);
     return json(201, { month, expense: exp });
   }
 
@@ -101,7 +112,8 @@ async function route(event) {
     if (!(await store.countOcr(today.slice(0, 7), OCR_MONTHLY_LIMIT)))
       throw new HttpError(429, `今月のAI読み取り回数（${OCR_MONTHLY_LIMIT}回）を使い切りました。iPhoneの中での読み取りに切り替えます`);
     const budget = await budgetFor(today.slice(0, 7));
-    const categories = budget.categories.filter((c) => c.group !== "fixed");
+    // AIには「分類/費目」の組から選ばせる（生活費の分類だけ。固定費は選ばせない）
+    const categories = budget.categories.filter((c) => c.group !== "fixed" && categoryOf(c.id));
     let r;
     try {
       r = await readReceiptImage({ image, mediaType, categories, today });
@@ -113,8 +125,10 @@ async function route(event) {
     const total = Number.isInteger(r.total) && r.total > 0 && r.total < 10_000_000 ? r.total : null;
     const date = /^\d{4}-\d{2}-\d{2}$/.test(r.date ?? "") ? findDate([r.date], today) : null;
     const shop = String(r.store ?? "").trim().slice(0, 40);
-    const categoryId = categories.some((c) => c.id === r.categoryId) ? r.categoryId : null;
-    return json(200, { total, date, shop, categoryId, ai: true, model: r.model });
+    const [catId, sub] = String(r.category ?? "").split("/");
+    const ok = categories.some((c) => c.id === catId) && isSub(catId, sub);
+    const payment = isPayment(r.payment) ? r.payment : null;
+    return json(200, { total, date, shop, categoryId: ok ? catId : null, subId: ok ? sub : null, payment, ai: true, model: r.model });
   }
 
   const del = path.match(/^\/api\/expenses\/([\w-]+)$/);
@@ -127,7 +141,8 @@ async function route(event) {
     if (!me.admin) throw new HttpError(403, "予算の変更はパパだけができます");
     const month = monthParam(body.month);
     const categories = validateCategories(body.categories);
-    await store.putBudget(month, { categories, updatedAt: new Date().toISOString(), updatedBy: me.id });
+    if (!categories.some((c) => c.group !== "fixed")) throw new HttpError(400, "生活費の分類がありません");
+    await store.putBudget(month, { v: 2, categories, updatedAt: new Date().toISOString(), updatedBy: me.id });
     return json(200, { month, budget: await store.getBudget(month) });
   }
 
@@ -135,11 +150,26 @@ async function route(event) {
 }
 
 // その月の予算。まだ無ければ前の月をコピー（前の月も無ければ初期値）して保存する。
+// 以前の形（費目1階層）の月は、ここで予算とその月の支出を新しい形（分類＋費目）に書き換える。
 async function budgetFor(month) {
   const existing = await store.getBudget(month);
-  if (existing) return existing;
-  const prev = await store.getBudget(prevMonth(month));
-  const created = { categories: prev?.categories ?? DEFAULT_CATEGORIES, updatedAt: new Date().toISOString(), copiedFrom: prev ? prevMonth(month) : "default" };
+  if (existing?.v === 2) return existing;
+  if (existing) {
+    for (const e of await store.listExpenses(month)) {
+      let m = migrateExpense(e);
+      // 費目が無かった支出は、メモ（店名）から費目を推測する（分からなければ分類のいつもの費目のまま）
+      if (!e.subId && e.memo) {
+        const g = guessCategory({ shop: e.memo, text: "" }, [], [m.categoryId]);
+        if (g?.subId && isSub(m.categoryId, g.subId)) m = { ...m, subId: g.subId };
+      }
+      if (m !== e) await store.putExpense(month, m);
+    }
+    const migrated = { ...migrateBudget(existing), migratedAt: new Date().toISOString() };
+    await store.putBudget(month, migrated);
+    return migrated;
+  }
+  const prev = migrateBudget(await store.getBudget(prevMonth(month)));
+  const created = { v: 2, categories: prev?.categories ?? DEFAULT_CATEGORIES, updatedAt: new Date().toISOString(), copiedFrom: prev ? prevMonth(month) : "default" };
   await store.putBudget(month, created);
   return created;
 }

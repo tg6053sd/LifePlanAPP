@@ -72,7 +72,7 @@ Resources:
       Handler: server/index.handler
       MemorySize: 512
       # AIでのレシート読み取りに数秒〜十数秒かかるため長め
-      Timeout: 30
+      Timeout: 60
       Role: !GetAtt FunctionRole.Arn
       LoggingConfig: { LogGroup: !Ref LogGroup }
       Environment:
@@ -80,7 +80,7 @@ Resources:
           TABLE_NAME: !Ref Table
           APP_PASSCODE: !Ref Passcode
           OCR_MODEL: anthropic.claude-sonnet-5
-          OCR_MONTHLY_LIMIT: "150"
+          OCR_MONTHLY_LIMIT: "120"
       Code:
         # 本物のコードはデプロイ時に GitHub Actions が上書きする
         ZipFile: |

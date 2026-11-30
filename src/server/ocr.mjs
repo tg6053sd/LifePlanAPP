@@ -15,7 +15,7 @@ async function getClient() {
   if (fakeClient) return fakeClient;
   if (!client) {
     const { AnthropicBedrockMantle } = await import("@anthropic-ai/bedrock-sdk");
-    client = new AnthropicBedrockMantle({ awsRegion: process.env.AWS_REGION || "ap-northeast-1", timeout: 25_000, maxRetries: 1 });
+    client = new AnthropicBedrockMantle({ awsRegion: process.env.AWS_REGION || "ap-northeast-1", timeout: 50_000, maxRetries: 1 });
   }
   return client;
 }
@@ -37,12 +37,15 @@ export async function readReceiptImage({ image, mediaType, categories, today }) 
   const catList = categories.map((x) => `- ${x.id}: ${x.name}${x.note ? `（${x.note}）` : ""}`).join("\n");
   const response = await c.messages.create({
     model: OCR_MODEL,
-    max_tokens: 1024,
-    thinking: { type: "disabled" },
-    output_config: { format: { type: "json_schema", schema: SCHEMA(categories.map((x) => x.id)) } },
+    max_tokens: 8000,
+    // 少し考えさせると、合計と小計・お預りの取り違えや日付の読み違いが減る
+    thinking: { type: "adaptive" },
+    output_config: { effort: "medium", format: { type: "json_schema", schema: SCHEMA(categories.map((x) => x.id)) } },
     system:
       "あなたは日本の家計簿アプリのレシート読み取り係です。写真のレシートから、実際に支払った合計金額（税込）、購入日、店名を正確に読み取ります。" +
-      "小計・お預り・お釣り・ポイント・税額は合計金額ではありません。和暦は西暦に直します。レシートでない写真や読めない項目は、空文字または0にします。",
+      "小計・お預り・お釣り・ポイント・税額は合計金額ではありません（「合計」「お買上計」「ご請求額」などの行の金額、またはクレジット・電子マネーでの支払額）。" +
+      "かすれた数字は、品目の金額の合計や税額との整合で確かめます。和暦は西暦に直します。店名はレシート上部のロゴや店舗名から読み、住所や電話番号は含めません。" +
+      "レシートでない写真や読めない項目は、空文字または0にします。",
     messages: [
       {
         role: "user",

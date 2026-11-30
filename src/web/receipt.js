@@ -51,16 +51,16 @@ async function prepareImage(file) {
   return canvas;
 }
 
-// AIに送る写真: 長い辺1568px（これ以上大きくしても精度は変わらない）のJPEG
+// AIに送る写真: Claude が細部まで見られる最大サイズ（長い辺2576px・375万画素）に収めたJPEG
 async function photoForAi(file) {
   const bmp = await createImageBitmap(file);
-  const scale = Math.min(1, 1568 / Math.max(bmp.width, bmp.height));
+  const scale = Math.min(1, 2576 / Math.max(bmp.width, bmp.height), Math.sqrt(3_750_000 / (bmp.width * bmp.height)));
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(bmp.width * scale);
   canvas.height = Math.round(bmp.height * scale);
   canvas.getContext("2d").drawImage(bmp, 0, 0, canvas.width, canvas.height);
   bmp.close?.();
-  const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+  const dataUrl = canvas.toDataURL("image/jpeg", 0.9);
   return { image: dataUrl.slice(dataUrl.indexOf(",") + 1), mediaType: "image/jpeg" };
 }
 

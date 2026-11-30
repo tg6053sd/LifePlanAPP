@@ -404,7 +404,7 @@ function openAdd(categoryId) {
       status(
         (r.note ? `${r.note}。` : "") +
         (filled.length || how
-          ? `${filled.length ? `${filled.join("・")}を読み取りました。` : "金額が読めませんでした。テンキーで入れてください。"}${how ? `${how}。` : "費目を選んでください。"}違っていたら直してから「記録」を押してください`
+          ? `${filled.length ? `${r.via === "ai" ? "AIで" : ""}${filled.join("・")}を読み取りました。` : "金額が読めませんでした。テンキーで入れてください。"}${how ? `${how}。` : "費目を選んでください。"}違っていたら直してから「記録」を押してください`
           : "うまく読めませんでした。明るい所でレシート全体を撮り直すか、手で入れてください"),
         !r.total || Boolean(r.note)
       );

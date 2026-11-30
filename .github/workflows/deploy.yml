@@ -29,18 +29,27 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: 設定の確認
+        id: cfg
         env:
           ROLE: ${{ secrets.AWS_ROLE_ARN }}
           PASS: ${{ secrets.APP_PASSCODE }}
         run: |
-          if [ -z "$ROLE" ] || [ -z "$PASS" ]; then
-            echo "::error::GitHub の Secrets に AWS_ROLE_ARN と APP_PASSCODE を登録してください（docs/setup-iphone.md の手順4）"
+          # iPhoneでコピーしたときに入りやすい空白・改行・引用符を取り除く
+          ROLE_CLEAN=$(printf '%s' "$ROLE" | tr -d '[:space:]"'"'"'')
+          if [ -z "$ROLE_CLEAN" ] || [ -z "$PASS" ]; then
+            echo "::error::GitHub の Secrets に AWS_ROLE_ARN と APP_PASSCODE を登録してください（docs/setup-iphone.md の手順3）"
             exit 1
           fi
+          case "$ROLE_CLEAN" in
+            arn:aws:iam::*:role/*) ;;
+            *) echo "::error::AWS_ROLE_ARN は arn:aws:iam::<12桁の番号>:role/kakeibo-github-deploy の形で登録してください"; exit 1 ;;
+          esac
+          echo "::add-mask::$ROLE_CLEAN"
+          echo "role=$ROLE_CLEAN" >> "$GITHUB_OUTPUT"
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ steps.cfg.outputs.role }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: AWS の土台を作成・更新（CloudFormation）

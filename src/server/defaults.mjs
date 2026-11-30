@@ -21,15 +21,23 @@ const LIVING = {
 
 export const DEFAULT_CATEGORIES = [
   ...CATEGORY_TREE.map((c) => ({ id: c.id, name: c.name, icon: c.icon, group: "living", budget: LIVING[c.id]?.[0] ?? 0, note: LIVING[c.id]?.[1] ?? "" })),
-  { id: "loan", name: "ローン返済", icon: "🏠", group: "fixed", budget: 147000, note: "住宅10.4万・車4.3万" },
-  { id: "mgmt", name: "管理費・積立金", icon: "🏢", group: "fixed", budget: 42000, note: "" },
-  { id: "rental", name: "賃貸物件のローン・管理費", icon: "🔑", group: "fixed", budget: 85000, note: "家賃収入とほぼ相殺" },
-  { id: "proptax", name: "固定資産税", icon: "🧾", group: "fixed", budget: 28000, note: "" },
-  { id: "insurance", name: "生命保険", icon: "🛡️", group: "fixed", budget: 1000, note: "" },
-  { id: "nisa", name: "NISA積立", icon: "📈", group: "fixed", budget: 100000, note: "" },
+  { id: "loan", name: "ローン返済", icon: "🏠", group: "fixed", kind: "living", budget: 147000, note: "住宅10.4万・車4.3万" },
+  { id: "mgmt", name: "管理費・積立金", icon: "🏢", group: "fixed", kind: "living", budget: 42000, note: "" },
+  { id: "rental", name: "賃貸物件のローン・管理費", icon: "🔑", group: "fixed", kind: "living", budget: 85000, note: "家賃収入とほぼ相殺" },
+  { id: "proptax", name: "固定資産税", icon: "🧾", group: "fixed", kind: "living", budget: 28000, note: "" },
+  { id: "insurance", name: "生命保険", icon: "🛡️", group: "fixed", kind: "living", budget: 1000, note: "" },
+  { id: "nisa", name: "NISA積立", icon: "📈", group: "fixed", kind: "invest", budget: 100000, note: "" },
 ];
 
 export const MEMBERS = {
   husband: { id: "husband", name: "パパ", admin: true },
   wife: { id: "wife", name: "ママ", admin: false },
 };
+
+// 収入の初期の行（金額はパパが設定画面で入れる）
+export const DEFAULT_INCOME = [
+  { id: "salary", name: "給与", icon: "💼" },
+  { id: "bonus", name: "賞与", icon: "🎉" },
+  { id: "rent", name: "家賃収入", icon: "🔑" },
+  { id: "other", name: "その他の収入", icon: "➕" },
+];

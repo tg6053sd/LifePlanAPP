@@ -5,6 +5,9 @@
 //   PK = "MONTH#2026-12"  SK = "EXP#<日時>#<id>"          … 支出1件（分類 categoryId・費目 subId・支払方法 payment）
 //   PK = "RULES"          SK = "SHOP#<店名など>"            … 費目の学習（この店ならこの分類・費目）
 //   PK = "USAGE"          SK = "OCR#2026-12"                … その月のAI読み取り回数（費用の上限管理）
+//   PK = "SETTINGS"       SK = "TREE"                       … 分類・費目と費目の区分（設定画面で変える）
+//   PK = "YEAR#2026"      SK = "SPECIAL"                    … 臨時費の年間予算（費目ごとに月別の金額）
+//   PK = "YEAR#2026"      SK = "INCOME"                     … 収入の予定と実績（パパだけが見る）
 import { randomUUID } from "node:crypto";
 
 export function createStore() {
@@ -15,6 +18,12 @@ export function memoryStore() {
   const items = new Map(); // key: PK|SK
   const k = (pk, sk) => `${pk}|${sk}`;
   return {
+    async getDoc(p, s) {
+      return structuredClone(items.get(k(p, s))?.data ?? null);
+    },
+    async putDoc(p, s, data) {
+      items.set(k(p, s), { data: structuredClone(data) });
+    },
     async getBudget(month) {
       return structuredClone(items.get(k(pk(month), "BUDGET"))?.data ?? null);
     },
@@ -74,6 +83,15 @@ function dynamoStore(table) {
     })());
 
   return {
+    async getDoc(p, s) {
+      const { doc, d } = await lib();
+      const r = await doc.send(new d.GetCommand({ TableName: table, Key: { PK: p, SK: s } }));
+      return r.Item?.data ?? null;
+    },
+    async putDoc(p, s, data) {
+      const { doc, d } = await lib();
+      await doc.send(new d.PutCommand({ TableName: table, Item: { PK: p, SK: s, data } }));
+    },
     async getBudget(month) {
       const { doc, d } = await lib();
       const r = await doc.send(new d.GetCommand({ TableName: table, Key: { PK: pk(month), SK: "BUDGET" } }));

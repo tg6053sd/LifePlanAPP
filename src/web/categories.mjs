@@ -25,7 +25,7 @@ export const CATEGORY_TREE = [
   { id: "utility", name: "水道・光熱費", icon: "💡", main: "電気代", subs: ["光熱費", "電気代", "ガス・灯油代", "水道代", "その他水道・光熱費"] },
   { id: "phone", name: "通信費", icon: "📱", main: "携帯電話", subs: ["携帯電話", "固定電話", "インターネット", "放送視聴料", "情報サービス", "宅配便・運送", "その他通信費"] },
   { id: "housing", name: "住宅", icon: "🏠", main: "その他住宅", subs: ["住宅", "家賃・地代", "ローン返済", "管理費・積立金", "地震・火災保険", "その他住宅"] },
-  { id: "tax", name: "税・社会保障", icon: "🧾", main: "その他税・社会保障", subs: ["所得税・住民税", "年金保険料", "健康保険", "その他税・社会保障"] },
+  { id: "tax", name: "税・社会保障", icon: "🧾", main: "その他税・社会保障", subs: ["所得税・住民税", "年金保険料", "健康保険", "その他税・社会保障", "固定資産税"] },
   { id: "insure", name: "保険", icon: "🛡️", main: "生命保険", subs: ["生命保険", "医療保険", "その他保険"] },
   { id: "other", name: "その他", icon: "📦", main: "雑費", subs: ["仕送り", "事業経費", "事業原価", "事業投資", "寄付金", "雑費", "奨学金", "積立NISA・投信"] },
 ];
@@ -54,6 +54,8 @@ const OLD_TO_NEW = { allowance: { categoryId: "cash", subId: "おこずかい" }
 export function migrateExpense(e) {
   if (!e) return e;
   const moved = OLD_TO_NEW[e.categoryId];
+  // 費目が入っている支出は新しい形（設定画面で足した費目は初期の一覧に無いので、ここで書き換えない）
+  if (e.subId != null && !moved) return e.payment === null || isPayment(e.payment) ? e : { ...e, payment: null };
   const categoryId = moved?.categoryId ?? e.categoryId;
   const subId = isSub(categoryId, e.subId) ? e.subId : (moved?.subId ?? defaultSub(categoryId) ?? e.subId ?? null);
   const payment = isPayment(e.payment) ? e.payment : null; // 以前の入力は支払方法が不明
@@ -65,7 +67,7 @@ export function migrateExpense(e) {
 export function migrateRule(r) {
   if (!r) return r;
   const moved = OLD_TO_NEW[r.categoryId];
-  if (!moved && (r.subId == null || isSub(r.categoryId, r.subId))) return r;
+  if (!moved) return r;
   const categoryId = moved?.categoryId ?? r.categoryId;
   return { ...r, categoryId, subId: isSub(categoryId, r.subId) ? r.subId : (moved?.subId ?? null) };
 }
@@ -99,4 +101,131 @@ export function migrateBudget(budget) {
 /** その月の予算と支出をまとめて新しい形に（予算と支出のどちらが古くても可） */
 export function migrateMonth(budget, expenses) {
   return { budget: migrateBudget(budget), expenses: (expenses ?? []).map(migrateExpense) };
+}
+
+// ---------------- 費目の3区分と、設定画面で変えられる分類・費目 ----------------
+// 費目ごとに区分を持つ:
+//   living  … 生活費。毎月の予算（分類ごと）で予実を見る
+//   special … 臨時費。帰省・プレゼント・固定資産税など、その月特有の出費。年間予算を月別に割り当て、生活費とは別枠で見る
+//   invest  … 投資。収入から生活費・臨時費を引いた余りのうち、投資に回した分
+// 区分は支出には保存せず、読むときに費目から決める（費目の区分を変えると過去の支出もその区分で集計される）。
+export const KINDS = [
+  { id: "living", name: "生活費", short: "生活" },
+  { id: "special", name: "臨時費", short: "臨時" },
+  { id: "invest", name: "投資", short: "投資" },
+];
+export const isKind = (k) => KINDS.some((x) => x.id === k);
+
+// 初期の区分（ここに無い費目は生活費）
+const DEFAULT_KINDS = {
+  "transport/帰省": "special",
+  "transport/飛行機": "special",
+  "social/プレゼント代": "special",
+  "social/冠婚葬祭": "special",
+  "hobby/旅行": "special",
+  "special/家具・家電": "special",
+  "special/住宅・リフォーム": "special",
+  "car/車検・整備": "special",
+  "car/自動車保険": "special",
+  "car/税金": "special",
+  "tax/固定資産税": "special",
+  "other/積立NISA・投信": "invest",
+  "other/事業投資": "invest",
+};
+
+/**
+ * 分類・費目の一覧（設定画面で変えたものは DynamoDB の PK=SETTINGS, SK=TREE に保存）。
+ *   { v: 1, cats: [{ id, name, icon, main, deleted?, subs: [{ id, name, kind, deleted? }] }] }
+ * 費目の id は、初期の費目は名前そのもの（以前の支出の subId と同じ）、設定画面で足した費目は "n-xxxxxx"。
+ * 名前を変えても id は変わらないので、過去の支出はそのまま新しい名前で表示される。
+ * 消した分類・費目は deleted を付けて残す（過去の支出の名前を出すため。入力の選択肢には出さない）。
+ */
+export function defaultTree() {
+  return {
+    v: 1,
+    cats: CATEGORY_TREE.map((c) => ({
+      id: c.id,
+      name: c.name,
+      icon: c.icon,
+      main: c.main,
+      subs: c.subs.map((n) => ({ id: n, name: n, kind: DEFAULT_KINDS[`${c.id}/${n}`] ?? "living" })),
+    })),
+  };
+}
+
+/** 分類・費目の一覧から、引きやすい形を作る（画面とサーバーの両方で使う） */
+export function treeIndex(tree) {
+  const all = (tree?.cats?.length ? tree : defaultTree()).cats;
+  const byId = new Map(all.map((c) => [c.id, c]));
+  const subOf = (cid, sid) => byId.get(cid)?.subs.find((s) => s.id === sid) ?? null;
+  const active = all.filter((c) => !c.deleted).map((c) => ({ ...c, subs: c.subs.filter((s) => !s.deleted) }));
+  const activeById = new Map(active.map((c) => [c.id, c]));
+  return {
+    all,
+    cats: active,
+    cat: (id) => byId.get(id) ?? null,
+    activeCat: (id) => activeById.get(id) ?? null,
+    sub: subOf,
+    isSub: (cid, sid) => Boolean(activeById.get(cid)?.subs.some((s) => s.id === sid)),
+    // 分類のいつもの費目（MFの代表の費目 → 先頭の生活費の費目 → 先頭の費目）
+    defaultSub: (cid) => {
+      const c = activeById.get(cid);
+      if (!c) return null;
+      return (c.subs.find((s) => s.id === c.main) ?? c.subs.find((s) => s.kind === "living") ?? c.subs[0])?.id ?? null;
+    },
+    kindOf: (cid, sid) => subOf(cid, sid)?.kind ?? "living",
+    subName: (cid, sid) => subOf(cid, sid)?.name ?? sid ?? "",
+    // 生活費の予算の行を持つ分類（生活費の費目が1つでもある分類）
+    hasLiving: (c) => c.subs.some((s) => !s.deleted && s.kind === "living"),
+  };
+}
+
+/**
+ * 月の予算を、今の分類・費目にそろえる（読むたびに行う。書き込みはしない）。
+ * - 生活費の行: 生活費の費目がある分類ごと（名前・アイコンは設定に合わせる）。新しい分類は予算0で足す
+ * - 消した分類・生活費の費目が無くなった分類の行は外す（設定に無い独自の行は残す）
+ * - 固定費の行には区分（生活費 or 投資）を付ける。v:3 より前の予算では「NISA積立」を投資にする
+ */
+export function normalizeBudget(budget, ix) {
+  if (!budget) return budget;
+  const lines = budget.categories ?? [];
+  const stored = new Map(lines.filter((l) => l.group !== "fixed").map((l) => [l.id, l]));
+  const living = ix.cats.filter(ix.hasLiving).map((c) => {
+    const l = stored.get(c.id);
+    return { id: c.id, name: c.name, icon: c.icon, group: "living", budget: l?.budget ?? 0, note: l?.note ?? "" };
+  });
+  const custom = [...stored.values()].filter((l) => !ix.cat(l.id));
+  const fixed = lines
+    .filter((l) => l.group === "fixed")
+    .map((l) => ({ ...l, kind: l.kind === "invest" || (budget.v !== 3 && !l.kind && l.id === "nisa") ? "invest" : "living" }));
+  return { ...budget, v: 3, categories: [...living, ...custom, ...fixed] };
+}
+
+/**
+ * 1か月の支出を3区分に分けて集計する（画面とサーバーで同じ計算をする）
+ * 戻り値: { living: {分類id: 円}, special: {"分類/費目": 円}, invest: {"分類/費目": 円}, livingTotal, specialTotal, investTotal }
+ */
+export function splitByKind(expenses, ix) {
+  const out = { living: {}, special: {}, invest: {}, livingTotal: 0, specialTotal: 0, investTotal: 0 };
+  for (const e of expenses ?? []) {
+    const kind = ix.kindOf(e.categoryId, e.subId);
+    if (kind === "living") out.living[e.categoryId] = (out.living[e.categoryId] ?? 0) + e.amount;
+    else {
+      const k = `${e.categoryId}/${e.subId ?? ""}`;
+      out[kind][k] = (out[kind][k] ?? 0) + e.amount;
+    }
+    out[`${kind}Total`] += e.amount;
+  }
+  return out;
+}
+
+/** 予算の合計: 生活費（日々の分）・固定費（生活費の分）・投資（固定費のうち投資の分） */
+export function budgetTotals(budget) {
+  const t = { daily: 0, fixed: 0, invest: 0 };
+  for (const l of budget?.categories ?? []) {
+    if (l.group !== "fixed") t.daily += l.budget;
+    else if (l.kind === "invest") t.invest += l.budget;
+    else t.fixed += l.budget;
+  }
+  return t;
 }

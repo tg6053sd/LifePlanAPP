@@ -1,10 +1,13 @@
 // わが家の予算: 画面の処理（ビルド不要の素のJavaScript）
 import { guessCategory } from "/receipt-parse.mjs";
-import { PAYMENTS, categoryOf, defaultSub, isSub, isPayment, paymentOf } from "/categories.mjs";
+import { PAYMENTS, KINDS, isPayment, paymentOf, treeIndex, splitByKind, budgetTotals } from "/categories.mjs";
 const $ = (sel, el = document) => el.querySelector(sel);
 const app = $("#app");
-const yen = (n) => `¥${Math.round(n).toLocaleString("ja-JP")}`;
+const yen = (n) => `${n < 0 ? "−" : ""}¥${Math.abs(Math.round(n)).toLocaleString("ja-JP")}`;
 const man = (n) => `${(n / 10000).toLocaleString("ja-JP", { maximumFractionDigits: 1 })}万円`;
+// 年間の表用: 万円で小数1桁（例 52.3）
+const m1 = (n) => (n / 10000).toLocaleString("ja-JP", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+const kindName = (k) => KINDS.find((x) => x.id === k)?.name ?? "";
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const todayJst = () => new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
 
@@ -14,7 +17,13 @@ const state = {
   tab: "home",
   data: null,
   report: null, // 月次レポート（レポートのタブを開いたときだけ読む）
+  reportView: load("reportView") === "year" ? "year" : "month", // レポート: 月次 or 年間
+  year: null, // 年間レポート（/api/year）
+  setView: "budget", // 設定: budget（月の予算）・special（臨時費）・income（収入）・tree（分類・費目）
+  draft: null, // 設定画面で編集中の内容（保存するまで画面の中だけ）
 };
+// 分類・費目の引き方（データを読み直したときに作り直す）
+let ix = treeIndex(null);
 
 function load(k) {
   try { return localStorage.getItem(k); } catch { return null; }
@@ -83,21 +92,27 @@ async function refresh() {
   if (!state.token) return renderLogin();
   try {
     const thisMonth = todayJst().slice(0, 7) === state.month;
-    const [data, report] = await Promise.all([
+    const monthly = state.tab === "report" && state.reportView === "month";
+    const yearly = state.tab === "report" && state.reportView === "year";
+    const [data, report, year] = await Promise.all([
       api(`/api/month?m=${state.month}`),
-      state.tab === "report" ? api(`/api/report?m=${state.month}${thisMonth ? `&d=${Number(todayJst().slice(8, 10))}` : ""}`) : null,
+      monthly ? api(`/api/report?m=${state.month}${thisMonth ? `&d=${Number(todayJst().slice(8, 10))}` : ""}`) : null,
+      yearly ? api(`/api/year?y=${state.month.slice(0, 4)}`) : null,
     ]);
     state.data = data;
+    ix = treeIndex(data.tree);
     state.report = report;
+    state.year = year;
     render();
   } catch (e) {
     if (state.token) toast(e.message, true);
   }
 }
 
+// 生活費は生活費の費目だけで集計する（臨時費・投資の費目は別枠）
 function summarize(d) {
-  const spent = {};
-  for (const e of d.expenses) spent[e.categoryId] = (spent[e.categoryId] ?? 0) + e.amount;
+  const k = splitByKind(d.expenses, ix);
+  const spent = k.living;
   const cats = d.budget.categories.map((c) => {
     const s = spent[c.id] ?? 0;
     const ratio = c.budget > 0 ? s / c.budget : s > 0 ? 2 : 0;
@@ -106,7 +121,27 @@ function summarize(d) {
   const living = cats.filter((c) => c.group !== "fixed");
   const fixed = cats.filter((c) => c.group === "fixed");
   const sum = (arr, k) => arr.reduce((a, c) => a + c[k], 0);
-  return { cats, living, fixed, livingBudget: sum(living, "budget"), livingSpent: sum(living, "spent"), fixedBudget: sum(fixed, "budget"), fixedSpent: sum(fixed, "spent") };
+  // 臨時費: この月の予定（年間予算のこの月の分）と使った額を費目ごとに
+  const mi = Number(d.month.slice(5)) - 1;
+  const plan = d.special?.plan ?? {};
+  const keys = new Set([...Object.keys(plan).filter((key) => plan[key][mi] > 0), ...Object.keys(k.special)]);
+  const special = [...keys]
+    .map((key) => {
+      const [cid, sid] = splitKey(key);
+      const c = ix.cat(cid);
+      return { key, cid, sid, icon: c?.icon ?? "❓", catName: c?.name ?? "", name: ix.subName(cid, sid), plan: plan[key]?.[mi] ?? 0, spent: k.special[key] ?? 0 };
+    })
+    .sort((a, b) => b.plan - a.plan || b.spent - a.spent);
+  return {
+    cats, living, fixed, special, k,
+    livingBudget: sum(living, "budget"), livingSpent: sum(living, "spent"), fixedBudget: sum(fixed, "budget"), fixedSpent: sum(fixed, "spent"),
+    specialPlan: sum(special, "plan"), specialSpent: k.specialTotal,
+  };
+}
+
+function splitKey(key) {
+  const i = key.indexOf("/");
+  return i < 0 ? [key, ""] : [key.slice(0, i), key.slice(i + 1)];
 }
 
 function daysLeft(month) {
@@ -131,34 +166,55 @@ function render() {
       </div>
       <span class="me">${esc(d.me.name)}</span>
     </header>
-    <main class="page">${{ home: homeHtml, list: listHtml, report: reportHtml, budget: budgetHtml }[state.tab](d)}</main>
+    <main class="page">${{ home: homeHtml, list: listHtml, report: reportHtml, settings: settingsHtml }[state.tab](d)}</main>
     ${state.tab === "home" || state.tab === "list" ? `<button class="fab" data-act="add">＋ 支出を入れる</button>` : ""}
     <nav class="tabs">
-      ${[["home", "🏠", "ホーム"], ["list", "🧾", "履歴"], ["report", "📊", "レポート"], ["budget", "⚙️", "予算"]]
+      ${[["home", "🏠", "ホーム"], ["list", "🧾", "履歴"], ["report", "📊", "レポート"], ["settings", "⚙️", "設定"]]
         .map(([id, ic, label]) => `<button data-tab="${id}" ${state.tab === id ? 'aria-current="page"' : ""}><span>${ic}</span>${label}</button>`)
         .join("")}
     </nav>`;
   app.querySelectorAll("[data-tab]").forEach((b) =>
     b.addEventListener("click", () => {
       state.tab = b.dataset.tab;
+      state.draft = null;
       scrollTo(0, 0);
       // レポートは開いたときに読み込む（それまでは「読み込み中」を表示）
-      if (state.tab === "report" && state.report?.month !== state.month) {
-        state.report = null;
+      if (state.tab === "report" && !reportLoaded()) {
         render();
         refresh();
-      } else render();
+      } else if (state.tab === "settings") openSettings(state.setView);
+      else render();
     })
   );
   app.querySelectorAll("[data-goto]").forEach((b) => b.addEventListener("click", () => { state.month = b.dataset.goto; refresh(); }));
   $('[data-act="prev"]').addEventListener("click", () => shiftMonth(-1));
   $('[data-act="next"]').addEventListener("click", () => shiftMonth(1));
   $('[data-act="add"]')?.addEventListener("click", () => openAdd());
-  app.querySelectorAll("[data-cat]").forEach((b) => b.addEventListener("click", () => openAdd(b.dataset.cat)));
+  app.querySelectorAll("[data-cat]").forEach((b) => b.addEventListener("click", () => openAdd(b.dataset.cat, b.dataset.sub)));
   app.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", () => removeExpense(b.dataset.del)));
-  $("#save-budget")?.addEventListener("click", saveBudget);
+  app.querySelectorAll("[data-ymonth]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.month = b.dataset.ymonth;
+      state.reportView = "month";
+      save("reportView", "month");
+      render();
+      refresh();
+    })
+  );
+  app.querySelectorAll("[data-rview]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.reportView = b.dataset.rview;
+      save("reportView", state.reportView);
+      render();
+      if (!reportLoaded()) refresh();
+    })
+  );
   $("#logout")?.addEventListener("click", logout);
-  app.querySelectorAll(".edit-row input").forEach((i) => i.addEventListener("input", updateBudgetTotal));
+  if (state.tab === "settings") bindSettings();
+}
+
+function reportLoaded() {
+  return state.reportView === "year" ? state.year?.year === state.month.slice(0, 4) : state.report?.month === state.month;
 }
 
 function homeHtml(d) {
@@ -184,14 +240,40 @@ function homeHtml(d) {
       <h2>分類ごとの残り（タップで入力）</h2>
       <div class="cats">${s.living.filter((c) => c.budget > 0 || c.spent > 0).map(catHtml).join("")}</div>
     </section>
+    ${specialCardHtml(s)}
     <section class="card">
       <details class="fixed">
         <summary><span>固定費・積立（引き落とし）</span><span class="num">${man(s.fixedBudget)}</span></summary>
-        ${s.fixed.map((c) => `<div class="row"><span>${c.icon} ${esc(c.name)}</span><span class="num">${yen(c.budget)}</span></div>`).join("")}
+        ${s.fixed.map((c) => `<div class="row"><span>${c.icon} ${esc(c.name)}${c.kind === "invest" ? `<span class="kind-badge invest">投資</span>` : ""}</span><span class="num">${yen(c.budget)}</span></div>`).join("")}
         <p class="muted" style="font-size:13px;margin:8px 0 0">決まった額が引き落とされる分です。入力は不要です。</p>
       </details>
     </section>
     <p class="muted" style="text-align:center;font-size:13px;margin:0">今月の合計予算 ${man(s.livingBudget + s.fixedBudget)}（生活費 ${man(s.livingBudget)}・固定費 ${man(s.fixedBudget)}）</p>`;
+}
+
+// 臨時費（その月特有の出費）: 生活費とは別枠。年間予算のうち、この月に割り当てた分と使った額
+function specialCardHtml(s) {
+  if (!s.special.length) return "";
+  const over = s.specialSpent > s.specialPlan;
+  return `
+    <section class="card">
+      <h2>今月の臨時費（生活費とは別枠）</h2>
+      <div class="sp-total num"><span>使った <strong class="${over ? "over" : ""}">${yen(s.specialSpent)}</strong></span><span class="muted">予定 ${yen(s.specialPlan)}</span></div>
+      <div class="cats">${s.special
+        .map((x) => {
+          const lvl = x.plan ? (x.spent > x.plan ? "over" : x.spent >= x.plan * 0.8 ? "warn" : "") : x.spent ? "over" : "";
+          const pct = x.plan ? Math.min(100, (x.spent / x.plan) * 100) : x.spent ? 100 : 0;
+          return `<button class="cat" data-cat="${esc(x.cid)}" data-sub="${esc(x.sid)}">
+            <span class="ic">${x.icon}</span>
+            <span class="nm">${esc(x.name)}<span class="sub-name"> ${esc(x.catName)}</span></span>
+            <span class="rest num ${lvl}">${x.plan ? (x.spent > x.plan ? `${yen(x.spent - x.plan)}超え` : `残り${yen(x.plan - x.spent)}`) : "予定なし"}</span>
+            <div class="bar ${lvl}"><span style="width:${pct}%"></span></div>
+            <span class="meta num"><span>使った ${yen(x.spent)}</span><span>予定 ${yen(x.plan)}</span></span>
+          </button>`;
+        })
+        .join("")}</div>
+      <p class="muted" style="font-size:12px;margin:8px 0 0">年間でいくら使えるかは「📊レポート」の「年間」で見られます。</p>
+    </section>`;
 }
 
 function catHtml(c) {
@@ -222,11 +304,13 @@ function listHtml(d) {
           const label = `${dt.getMonth() + 1}/${dt.getDate()}（${"日月火水木金土"[dt.getDay()]}）`;
           return `<div class="day">${label}</div>${list
             .map((e) => {
-              const c = cats[e.categoryId] ?? { icon: "❓", name: "削除された分類" };
+              const c = ix.cat(e.categoryId) ?? cats[e.categoryId] ?? { icon: "❓", name: "削除された分類" };
               const pay = paymentOf(e.payment);
+              const sub = ix.subName(e.categoryId, e.subId);
+              const kind = ix.kindOf(e.categoryId, e.subId);
               return `<div class="exp">
                 <span class="ic">${c.icon}</span>
-                <div class="t"><div>${esc(c.name)}${e.subId && e.subId !== c.name ? `<span class="sub-name"> › ${esc(e.subId)}</span>` : ""}<span class="who-badge">${esc(names[e.by] ?? "")}</span></div><div>${pay ? `<span class="pay-badge">${pay.icon}${esc(pay.name)}</span>` : ""}${esc(e.memo) || (pay ? "" : "&nbsp;")}</div></div>
+                <div class="t"><div>${esc(c.name)}${sub && sub !== c.name ? `<span class="sub-name"> › ${esc(sub)}</span>` : ""}${kind !== "living" ? `<span class="kind-badge ${kind}">${kindName(kind)}</span>` : ""}<span class="who-badge">${esc(names[e.by] ?? "")}</span></div><div>${pay ? `<span class="pay-badge">${pay.icon}${esc(pay.name)}</span>` : ""}${esc(e.memo) || (pay ? "" : "&nbsp;")}</div></div>
                 <span class="amt num">${yen(e.amount)}</span>
                 <button class="del" data-del="${e.id}" aria-label="削除">✕</button>
               </div>`;
@@ -239,9 +323,16 @@ function listHtml(d) {
 
 // ---------------- 月次レポート ----------------
 // 生活費（日々入力する費目）について、月ごとの推移・前月比・予算対比を見る。固定費は予算額のままなので対象外
-function reportHtml() {
+function reportHtml(d) {
+  const seg = `<div class="seg" role="tablist">${[["month", "月次（生活費）"], ["year", "年間の累計"]]
+    .map(([id, label]) => `<button role="tab" data-rview="${id}" aria-selected="${state.reportView === id}">${label}</button>`)
+    .join("")}</div>`;
+  if (!reportLoaded()) return `${seg}<section class="card"><p class="empty">レポートを読み込み中…</p></section>`;
+  return seg + (state.reportView === "year" ? yearHtml(d) : monthReportHtml());
+}
+
+function monthReportHtml() {
   const r = state.report;
-  if (!r || r.month !== state.month) return `<section class="card"><p class="empty">レポートを読み込み中…</p></section>`;
   const living = r.categories.filter((c) => c.group !== "fixed");
   const ids = new Set(living.map((c) => c.id));
   const today = todayJst();
@@ -293,9 +384,9 @@ function reportHtml() {
   // 分類の中の費目（中項目）: 今月か先月に使ったものだけ、多い順
   const subsOf = (c) => {
     const pre = `${c.id}/`;
-    const names = new Set([...(categoryOf(c.id)?.subs ?? []).map((n) => pre + n), ...Object.keys(cur.subs ?? {}), ...Object.keys(prev.subs ?? {})].filter((k) => k.startsWith(pre)));
+    const names = new Set([...(ix.cat(c.id)?.subs ?? []).map((x) => pre + x.id), ...Object.keys(cur.subs ?? {}), ...Object.keys(prev.subs ?? {})].filter((k) => k.startsWith(pre)));
     return [...names]
-      .map((k) => ({ name: k.slice(pre.length) || "（費目なし）", s: cur.subs?.[k] ?? 0, p: usedIn(prev, "subs", k) }))
+      .map((k) => ({ name: ix.subName(c.id, k.slice(pre.length)) || "（費目なし）", s: cur.subs?.[k] ?? 0, p: usedIn(prev, "subs", k) }))
       .filter((x) => x.s || x.p)
       .sort((a, b) => b.s - a.s || b.p - a.p);
   };
@@ -352,9 +443,37 @@ function reportHtml() {
       </details>`
         )
         .join("")}
-      <p class="muted" style="font-size:12px;margin:10px 0 0">分類をタップすると、費目ごとの内訳と${r.months.length}か月の推移が出ます。予算は「⚙️予算」で変えられます。</p>
+      <p class="muted" style="font-size:12px;margin:10px 0 0">分類をタップすると、費目ごとの内訳と${r.months.length}か月の推移が出ます。臨時費・投資の費目はここに入りません。予算は「⚙️設定」で変えられます。</p>
     </section>
-    ${payHtml()}`;
+    ${payHtml()}
+    ${specialHtml()}`;
+
+  // この月の臨時費（生活費とは別枠）: 費目ごとの予定と使った額
+  function specialHtml() {
+    const keys = new Set([...Object.keys(cur.specialPlan ?? {}), ...Object.keys(cur.special ?? {})]);
+    if (!keys.size) return "";
+    const list = [...keys]
+      .map((key) => {
+        const [cid, sid] = splitKey(key);
+        return { c: ix.cat(cid), name: ix.subName(cid, sid), plan: cur.specialPlan?.[key] ?? 0, s: cur.special?.[key] ?? 0 };
+      })
+      .sort((a, b) => b.s - a.s || b.plan - a.plan);
+    const plan = list.reduce((a, x) => a + x.plan, 0);
+    const spent = list.reduce((a, x) => a + x.s, 0);
+    return `<section class="card">
+      <h2>${m}月の臨時費（生活費とは別枠）</h2>
+      <div class="sp-total num"><span>使った <strong class="${spent > plan ? "over" : ""}">${yen(spent)}</strong></span><span class="muted">予定 ${yen(plan)}</span></div>
+      ${list
+        .map(
+          (x) => `<div class="prow">
+        <span class="nm">${x.c?.icon ?? "❓"} ${esc(x.name)}<span class="sub-name"> ${esc(x.c?.name ?? "")}</span></span>
+        <span class="amt num">${yen(x.s)}<small class="${x.s > x.plan ? "over" : ""}">予定 ${yen(x.plan)}</small></span>
+        <span class="dl num">${x.plan ? delta(x.s - x.plan) : `<span class="muted">予定なし</span>`}</span>
+      </div>`
+        )
+        .join("")}
+    </section>`;
+  }
 
   // 支払方法ごと（カード・現金など）。以前の入力は支払方法が無いので「未設定」にまとめる
   function payHtml() {
@@ -379,43 +498,495 @@ function reportHtml() {
   }
 }
 
-function budgetHtml(d) {
-  const s = summarize(d);
-  const rows = (arr) =>
-    arr.map((c) => `<div class="edit-row"><span>${c.icon}</span><label for="b-${c.id}">${esc(c.name)}${c.note ? `<small class="muted" style="display:block;font-size:11px">${esc(c.note)}</small>` : ""}</label>
-      <input id="b-${c.id}" data-id="${c.id}" inputmode="numeric" value="${c.budget}" ${d.me.admin ? "" : "disabled"}></div>`).join("");
+// ---------------- 年間の累計 ----------------
+// 収入 → 生活費（日々の分＋固定費）→ 臨時費 → 余剰 → 投資 → 貯蓄 の流れを、今月までの累計と年間の予算で見る。
+// 収入・余剰・投資・貯蓄はパパの画面だけ（サーバーもママには収入を返さない）
+function yearHtml(d) {
+  const Y = state.year;
+  const admin = Y.months[0]?.budget.income !== undefined;
+  // 累計の対象: 始まった月のうち、アプリで予算を立てていた月（使い始める前の月は数えない）
+  const started = Y.months.filter((x) => x.started && x.hasBudget);
+  const n = started.length;
+  const sum = (rows, f) => rows.reduce((a, x) => a + f(x), 0);
+  // 収入の実績が未入力の月は、予定の額で計算する（どの月かは注記に出す）
+  const incomeA = (x) => x.actual.income ?? x.budget.income;
+  const missing = admin ? started.filter((x) => x.actual.income == null && x.budget.income > 0).map((x) => Number(x.month.slice(5))) : [];
+  const totals = (rows, pick) => {
+    const t = { income: 0, daily: 0, fixed: 0, special: 0, invest: 0 };
+    for (const x of rows) {
+      const v = pick(x);
+      for (const k of Object.keys(t)) t[k] += (k === "income" && pick === actualOf ? incomeA(x) : v[k]) ?? 0;
+    }
+    t.living = t.daily + t.fixed;
+    t.surplus = t.income - t.living - t.special;
+    t.saving = t.surplus - t.invest;
+    return t;
+  };
+  const planOf = (x) => x.budget;
+  const actualOf = (x) => x.actual;
+  const P = totals(started, planOf);
+  const A = totals(started, actualOf);
+  const full = totals(Y.months, planOf);
+  const yr = Number(Y.year);
+  const mOf = (x) => Number(x.month.slice(5));
+  const range = n ? (n === 1 ? `${mOf(started[0])}月` : `${mOf(started[0])}〜${mOf(started.at(-1))}月`) : "";
+
+  // 差の色: 収入・余剰・貯蓄は多いほど良い、支出は少ないほど良い、投資は色を付けない
+  const diffHtml = (v, better) => {
+    if (!v) return `<span class="muted">±0</span>`;
+    const good = better === "more" ? v > 0 : better === "less" ? v < 0 : null;
+    return `<span class="${good == null ? "" : good ? "good" : "bad"}">${v > 0 ? "+" : "−"}${yen(Math.abs(v))}</span>`;
+  };
+  const line = (label, key, better, cls = "") =>
+    `<div class="frow ${cls}"><span>${label}</span><span class="num">${yen(P[key])}</span><span class="num strong">${yen(A[key])}</span><span class="num">${diffHtml(A[key] - P[key], better)}</span></div>`;
+
+  let flow = "";
+  if (admin) {
+    // 収入の使い道（実績）: 生活費・臨時費・投資・貯蓄の割合
+    const base = Math.max(A.income, A.living + A.special + A.invest, 1);
+    const seg = (v, cls, label) => (v > 0 ? `<span class="${cls}" style="width:${(v / base) * 100}%" title="${label} ${yen(v)}"></span>` : "");
+    flow = `
+    <section class="card summary">
+      <h2>${yr}年の収支（${range || "まだ始まっていません"}の累計）</h2>
+      <div class="big num ${A.saving < 0 ? "over" : ""}">${A.saving < 0 ? "−" : ""}${yen(Math.abs(A.saving))}</div>
+      <div class="sub num"><span>貯蓄に残った額</span><span>予算では ${yen(P.saving)}</span></div>
+      <div class="stack">${seg(A.living, "s-living", "生活費")}${seg(A.special, "s-special", "臨時費")}${seg(A.invest, "s-invest", "投資")}${seg(Math.max(0, A.saving), "s-saving", "貯蓄")}</div>
+      <p class="legend muted"><i class="s-living"></i>生活費 <i class="s-special"></i>臨時費 <i class="s-invest"></i>投資 <i class="s-saving"></i>貯蓄${A.saving < 0 ? `<span class="bad">（収入を${yen(-A.saving)}上回り）</span>` : ""}</p>
+      <div class="flow">
+        <div class="frow head muted"><span></span><span>予算</span><span>実績</span><span>差</span></div>
+        ${line("収入", "income", "more")}
+        ${line("生活費", "living", "less")}
+        ${line("　日々の生活費", "daily", "less", "child")}
+        ${line("　固定費", "fixed", "less", "child")}
+        ${line("臨時費", "special", "less")}
+        ${line("余剰", "surplus", "more", "total")}
+        ${line("投資", "invest", null)}
+        ${line("貯蓄", "saving", "more", "total")}
+      </div>
+      <p class="muted note">余剰 = 収入 − 生活費 − 臨時費、貯蓄 = 余剰 − 投資。予算は${range || "その年"}の分。${
+        missing.length ? `<br>収入の実績が未入力の月（${missing.join("・")}月）は予定の額で計算しています。` : ""
+      }</p>
+      <details class="fixed annual">
+        <summary><span>年間の予算（1〜12月）</span><span class="num">貯蓄 ${man(full.saving)}</span></summary>
+        ${[["収入", "income"], ["生活費", "living"], ["臨時費", "special"], ["余剰", "surplus"], ["投資", "invest"], ["貯蓄", "saving"]]
+          .map(([l, k]) => `<div class="row"><span>${l}</span><span class="num">${yen(full[k])}</span></div>`)
+          .join("")}
+      </details>
+    </section>`;
+  }
+
+  // 生活費トータルと臨時費、それを足したもの（ママの画面にも出す）
+  const specialYear = sum(Y.special, (x) => sum(x.plan, (v) => v));
+  const specialUsed = sum(Y.special, (x) => sum(x.actual, (v) => v));
+  const both = `
+    <section class="card">
+      <h2>生活費と臨時費（${range || "累計"}）</h2>
+      <div class="flow">
+        <div class="frow head muted"><span></span><span>予算</span><span>実績</span><span>差</span></div>
+        ${line("日々の生活費", "daily", "less")}
+        ${line("固定費", "fixed", "less")}
+        ${line("生活費 計", "living", "less", "total")}
+        ${line("臨時費", "special", "less")}
+        <div class="frow total"><span>合計</span><span class="num">${yen(P.living + P.special)}</span><span class="num strong">${yen(A.living + A.special)}</span><span class="num">${diffHtml(A.living + A.special - P.living - P.special, "less")}</span></div>
+      </div>
+      <div class="sp-year">
+        <div><small>臨時費の年間の枠</small><strong class="num">${yen(specialYear)}</strong></div>
+        <div><small>使った（${yr}年）</small><strong class="num">${yen(specialUsed)}</strong></div>
+        <div><small>残り</small><strong class="num ${specialUsed > specialYear ? "over" : ""}">${specialUsed > specialYear ? "−" : ""}${yen(Math.abs(specialYear - specialUsed))}</strong></div>
+      </div>
+    </section>`;
+
+  // 月ごと（万円）。未来の月は予算を薄く表示
+  const cols = admin ? [["income", "収入"], ["living", "生活費"], ["special", "臨時費"], ["invest", "投資"], ["saving", "貯蓄"]] : [["daily", "日々"], ["living", "生活費計"], ["special", "臨時費"], ["both", "合計"]];
+  const monthVals = (x, src) => {
+    const v = { ...src };
+    if (src === x.actual) v.income = incomeA(x);
+    v.living = v.daily + v.fixed;
+    v.both = v.living + v.special;
+    v.saving = (v.income ?? 0) - v.living - v.special - v.invest;
+    return v;
+  };
+  const table = `
+    <section class="card">
+      <h2>月ごと（万円・タップでその月へ）</h2>
+      <div class="ytable" style="--cols:${cols.length}">
+        <div class="yrow head muted"><span>月</span>${cols.map(([, l]) => `<span>${l}</span>`).join("")}</div>
+        ${Y.months
+          .map((x) => {
+            const a = monthVals(x, x.actual);
+            const p = monthVals(x, x.budget);
+            const mm = Number(x.month.slice(5));
+            const cell = ([k]) => {
+              if (x.started && !x.hasBudget && k !== "income") return `<span class="muted">—</span>`; // アプリを使い始める前の月
+              if (!x.started) return `<span class="num muted plan">${x.hasBudget || k === "special" || k === "income" ? m1(p[k]) : "—"}</span>`;
+              const over = ["living", "special", "daily", "both"].includes(k) ? a[k] > p[k] : k === "saving" || k === "income" ? a[k] < p[k] : false;
+              const est = k === "income" || k === "saving" ? x.actual.income == null && x.budget.income > 0 : false;
+              return `<span class="num ${over ? "bad" : ""}" title="予算 ${yen(p[k])}">${m1(a[k])}${est ? "<sup>予</sup>" : ""}</span>`;
+            };
+            return `<button class="yrow${x.month === state.month ? " sel" : ""}" data-ymonth="${x.month}"><span>${mm}月</span>${cols.map(cell).join("")}</button>`;
+          })
+          .join("")}
+      </div>
+      <p class="muted note">赤字は予算を外れた月（支出は超えた、収入・貯蓄は届かなかった）。薄い数字はこれからの月の予算です。</p>
+    </section>`;
+
+  // 臨時費の費目ごと: 年間予算・使った・残り。タップで月ごとの予定と実績
+  const items = [...Y.special].sort((a, b) => sum(b.plan, (v) => v) - sum(a.plan, (v) => v));
+  const special = `
+    <section class="card">
+      <h2>臨時費の費目ごと（${yr}年）</h2>
+      ${items.length ? `<div class="rhead muted"><span>費目</span><span>使った／年間予算</span><span>残り</span></div>` : `<p class="empty">臨時費の予算はまだありません。「⚙️設定」の「臨時費」で費目ごとに月別の予算を入れられます。</p>`}
+      ${items
+        .map((x) => {
+          const plan = sum(x.plan, (v) => v);
+          const used = sum(x.actual, (v) => v);
+          const ratio = plan ? used / plan : used ? 2 : 0;
+          const lvl = ratio > 1 ? "over" : ratio >= 0.8 ? "warn" : "";
+          const months = x.plan.map((v, i) => ({ i, p: v, a: x.actual[i] })).filter((m) => m.p || m.a);
+          return `<details class="rrow">
+            <summary>
+              <span class="nm">${x.icon} ${esc(x.name)}<span class="sub-name"> ${esc(x.catName)}</span></span>
+              <span class="amt num"><span>${yen(used)}</span><small class="${lvl}">${plan ? `${yen(plan)}の${Math.round(ratio * 100)}%` : "予算なし"}</small></span>
+              <span class="dl num ${used > plan ? "bad" : ""}">${used > plan ? "−" : ""}${yen(Math.abs(plan - used))}</span>
+              <span class="bar mini ${lvl}"><span style="width:${plan ? Math.min(100, ratio * 100) : used ? 100 : 0}%"></span></span>
+            </summary>
+            <div class="subs">${months
+              .map((m) => `<div class="srow"><span>${m.i + 1}月</span><span class="num">予定 ${yen(m.p)}</span><span class="num ${m.a > m.p ? "bad" : ""}">${yen(m.a)}</span></div>`)
+              .join("")}${x.note ? `<div class="srow"><span>${esc(x.note)}</span></div>` : ""}</div>
+          </details>`;
+        })
+        .join("")}
+    </section>`;
+
+  return flow + both + table + special;
+}
+
+// ---------------- 設定 ----------------
+// 月の予算・臨時費（年間予算を月別に）・収入（パパだけ）・分類と費目（パパだけ）。
+// 編集中の内容は state.draft に持ち、「保存」を押すまでサーバーには送らない
+function settingViews(d) {
+  return [["budget", "月の予算"], ["special", "臨時費"], ...(d.me.admin ? [["income", "収入"], ["tree", "分類・費目"]] : [])];
+}
+
+function openSettings(view) {
+  state.setView = view;
+  render();
+}
+
+function draftKey(view) {
+  return `${view}:${view === "budget" ? state.month : view === "tree" ? "" : state.month.slice(0, 4)}`;
+}
+
+// 編集用のコピーを作る（収入はサーバーから読む）
+function ensureDraft(d) {
+  const view = state.setView;
+  const key = draftKey(view);
+  if (state.draft?.key === key) return true;
+  if (view === "budget") state.draft = { key, data: structuredClone(d.budget.categories) };
+  else if (view === "special") state.draft = { key, data: { plan: structuredClone(d.special.plan), notes: structuredClone(d.special.notes ?? {}) } };
+  else if (view === "tree") state.draft = { key, data: d.tree.cats.filter((c) => !c.deleted).map((c) => ({ ...c, subs: c.subs.filter((x) => !x.deleted).map((x) => ({ ...x })) })) };
+  else if (view === "income") {
+    if (state.draft?.loading === key) return false;
+    state.draft = { key: null, loading: key };
+    api(`/api/income?y=${key.slice(-4)}`)
+      .then((r) => {
+        if (state.draft?.loading !== key) return;
+        state.draft = { key, data: r.lines };
+        render();
+      })
+      .catch((e) => toast(e.message, true));
+    return false;
+  }
+  return true;
+}
+
+const openKeys = new Set(); // 開いている折りたたみ（描き直しても開いたままにする）
+const dk = (k) => `data-dk="${esc(k)}" ${openKeys.has(k) ? "open" : ""}`;
+
+function settingsHtml(d) {
+  const views = settingViews(d);
+  if (!views.some(([id]) => id === state.setView)) state.setView = "budget";
+  const seg = `<div class="seg" role="tablist">${views
+    .map(([id, label]) => `<button role="tab" data-setview="${id}" aria-selected="${state.setView === id}">${label}</button>`)
+    .join("")}</div>`;
+  const ready = ensureDraft(d);
+  const body = !ready
+    ? `<section class="card"><p class="empty">読み込み中…</p></section>`
+    : { budget: budgetForm, special: specialForm, income: incomeForm, tree: treeForm }[state.setView](d);
+  return `${seg}${body}<button class="ghost" id="logout">ログアウト</button>`;
+}
+
+const numVal = (v) => Number(String(v).replace(/[^\d]/g, "") || 0);
+const saveRow = (d, label, id) =>
+  d.me.admin ? `<button class="primary" id="${id}">${label}</button>` : `<p class="muted" style="font-size:13px;margin:0">変更はパパの画面からできます。</p>`;
+
+// 月の予算: 生活費は分類ごと（名前は「分類・費目」で変える）。固定費は名前・区分・追加・削除もここで
+function budgetForm(d) {
+  const lines = state.draft.data;
+  const dis = d.me.admin ? "" : "disabled";
+  const living = lines.map((c, i) => ({ c, i })).filter(({ c }) => c.group !== "fixed");
+  const fixed = lines.map((c, i) => ({ c, i })).filter(({ c }) => c.group === "fixed");
+  const t = budgetTotals({ categories: lines });
   return `
     <section class="card">
-      <h2>生活費の予算（分類ごと）</h2>
-      ${rows(s.living)}
-      <div class="total-row"><span>生活費 計</span><span class="num" id="total-living">${yen(s.livingBudget)}</span></div>
+      <h2>生活費の予算（分類ごと・毎月）</h2>
+      ${living
+        .map(({ c, i }) => `<div class="edit-row"><span>${c.icon}</span><label for="b-${i}">${esc(c.name)}${c.note ? `<small class="muted" style="display:block;font-size:11px">${esc(c.note)}</small>` : ""}</label>
+        <input id="b-${i}" data-b="${i}" data-f="budget" inputmode="numeric" value="${c.budget}" ${dis}></div>`)
+        .join("")}
+      <div class="total-row"><span>生活費 計</span><span class="num" id="total-daily">${yen(t.daily)}</span></div>
+      <p class="muted note">生活費の費目がある分類だけが並びます。臨時費・投資の費目は「臨時費」と下の固定費で予算を立てます。</p>
     </section>
     <section class="card">
-      <h2>固定費・積立</h2>
-      ${rows(s.fixed)}
-      <div class="total-row"><span>固定費 計</span><span class="num" id="total-fixed">${yen(s.fixedBudget)}</span></div>
+      <h2>固定費・積立（引き落とし・入力しない）</h2>
+      ${fixed
+        .map(
+          ({ c, i }) => `<div class="fx-row">
+        <input type="text" data-b="${i}" data-f="name" value="${esc(c.name)}" aria-label="名前" ${dis}>
+        <input data-b="${i}" data-f="budget" inputmode="numeric" value="${c.budget}" aria-label="金額" ${dis}>
+        <select data-b="${i}" data-f="kind" aria-label="区分" ${dis}>${["living", "invest"].map((k) => `<option value="${k}" ${c.kind === k ? "selected" : ""}>${k === "living" ? "生活費" : "投資"}</option>`).join("")}</select>
+        ${d.me.admin ? `<button class="del" data-delfixed="${i}" aria-label="${esc(c.name)}を削除">✕</button>` : ""}
+      </div>`
+        )
+        .join("")}
+      ${d.me.admin ? `<button class="ghost add" id="add-fixed">＋ 固定費を追加</button>` : ""}
+      <div class="total-row"><span>固定費（生活費の分）</span><span class="num" id="total-fixed">${yen(t.fixed)}</span></div>
+      <div class="total-row sub"><span>投資（NISA積立など）</span><span class="num" id="total-invest">${yen(t.invest)}</span></div>
+      <p class="muted note">区分を「投資」にした行は、年間の収支で投資として数えます（例: NISA積立）。固定資産税のように年に数回の支払いは「臨時費」で月を決めて予算を立てるのがおすすめです。</p>
     </section>
-    ${d.me.admin ? `<button class="primary" id="save-budget">この月の予算を保存</button>
-      <p class="muted" style="font-size:13px;margin:0">次の月を開くと、この月の予算が自動でコピーされます。</p>`
-      : `<p class="muted" style="font-size:13px;margin:0">予算の変更はパパの画面からできます。</p>`}
-    <button class="ghost" id="logout">ログアウト</button>`;
+    ${saveRow(d, "この月の予算を保存", "save-budget")}
+    ${d.me.admin ? `<p class="muted" style="font-size:13px;margin:0">次の月を開くと、この月の予算が自動でコピーされます。</p>` : ""}`;
 }
 
-function updateBudgetTotal() {
-  const s = summarize(state.data);
-  const val = (c) => Number($(`#b-${c.id}`)?.value.replace(/[^\d]/g, "") || 0);
-  $("#total-living").textContent = yen(s.living.reduce((a, c) => a + val(c), 0));
-  $("#total-fixed").textContent = yen(s.fixed.reduce((a, c) => a + val(c), 0));
+// 臨時費: 区分が「臨時費」の費目ごとに、年間予算を月別に割り当てる
+function specialForm(d) {
+  const { plan, notes } = state.draft.data;
+  const year = state.month.slice(0, 4);
+  const dis = d.me.admin ? "" : "disabled";
+  const items = [];
+  for (const c of ix.cats) for (const x of c.subs) if (x.kind === "special") items.push({ key: `${c.id}/${x.id}`, icon: c.icon, name: x.name, cat: c.name });
+  // 予算があるのに臨時費の費目でなくなったもの（区分を変えた・消した）も、消せるように出す
+  for (const key of Object.keys(plan)) {
+    if (items.some((x) => x.key === key)) continue;
+    const [cid, sid] = splitKey(key);
+    items.push({ key, icon: ix.cat(cid)?.icon ?? "❓", name: ix.subName(cid, sid), cat: ix.cat(cid)?.name ?? "", stale: true });
+  }
+  const total = (key) => (plan[key] ?? []).reduce((a, v) => a + v, 0);
+  const all = items.reduce((a, x) => a + total(x.key), 0);
+  return `
+    <section class="card">
+      <h2>${Number(year)}年の臨時費（年間予算を月別に）</h2>
+      <div class="sp-total num"><span>年間の枠</span><strong id="sp-all">${yen(all)}</strong></div>
+      ${d.special.copiedFrom && d.special.year === year ? `<p class="muted note">${d.special.copiedFrom}年の予算を表示しています。保存すると${Number(year)}年の予算になります。</p>` : ""}
+      <p class="muted note">帰省・プレゼント・固定資産税など、その月特有の出費の予算です。かかりそうな月に金額を入れておくと、その月のホームとレポートに出ます。生活費の予算とは別枠です。</p>
+      ${items
+        .map(
+          (x) => `<details class="sp-item" ${dk(`sp:${x.key}`)}>
+        <summary><span class="nm">${x.icon} ${esc(x.name)}<span class="sub-name"> ${esc(x.cat)}</span>${x.stale ? `<span class="kind-badge">臨時費ではない</span>` : ""}</span><span class="num" data-sptotal="${esc(x.key)}">${yen(total(x.key))}</span></summary>
+        <div class="months">${Array.from({ length: 12 }, (_, i) => `<label><span>${i + 1}月</span><input inputmode="numeric" data-sp="${esc(x.key)}" data-i="${i}" value="${plan[x.key]?.[i] || ""}" placeholder="0" ${dis}></label>`).join("")}</div>
+        <input type="text" class="sp-note" data-spnote="${esc(x.key)}" value="${esc(notes[x.key] ?? "")}" placeholder="メモ（例: お盆と年末の帰省）" maxlength="60" ${dis}>
+      </details>`
+        )
+        .join("")}
+      ${items.length ? "" : `<p class="empty">臨時費の費目がありません。「分類・費目」で費目の区分を「臨時費」にしてください。</p>`}
+      ${d.me.admin ? `<p class="muted note">臨時費の費目を増やすには「分類・費目」で区分を「臨時費」にします。</p>` : ""}
+    </section>
+    ${saveRow(d, `${Number(year)}年の臨時費の予算を保存`, "save-special")}`;
 }
 
-async function saveBudget() {
-  const categories = state.data.budget.categories.map((c) => ({ ...c, budget: Number($(`#b-${c.id}`).value.replace(/[^\d]/g, "") || 0) }));
+// 収入（パパだけ）: 行ごとに月別の予定と実績
+function incomeForm(d) {
+  const lines = state.draft.data;
+  const year = state.month.slice(0, 4);
+  const thisMi = todayJst().slice(0, 4) === year ? Number(todayJst().slice(5, 7)) - 1 : -1;
+  const sum = (arr) => arr.reduce((a, v) => a + (v ?? 0), 0);
+  return `
+    <section class="card">
+      <h2>${Number(year)}年の収入（予定と実績）</h2>
+      <div class="sp-total num"><span>年間の予定</span><strong id="inc-plan">${yen(lines.reduce((a, l) => a + sum(l.plan), 0))}</strong></div>
+      <p class="muted note">ママの画面には出ません。予定は月ごとに入れ（賞与は支給月だけ）、入金があったら実績を入れます。実績が空の月は、年間の収支を予定の額で計算します。</p>
+      ${lines
+        .map(
+          (l, li) => `<details class="sp-item" ${dk(`inc:${l.id ?? li}`)}>
+        <summary><span class="nm">${esc(l.icon ?? "")} ${esc(l.name)}</span><span class="num" data-inctotal="${li}">${yen(sum(l.plan))}</span></summary>
+        <div class="inc-name"><input type="text" data-inc="${li}" data-f="name" value="${esc(l.name)}" aria-label="名前" maxlength="20"><button class="del" data-delinc="${li}" aria-label="${esc(l.name)}を削除">✕</button></div>
+        <div class="inc-grid">
+          <span class="muted">月</span><span class="muted">予定</span><span class="muted">実績</span>
+          ${Array.from({ length: 12 }, (_, i) => `<span class="${i === thisMi ? "now" : ""}">${i + 1}月</span>
+            <input inputmode="numeric" data-inc="${li}" data-f="plan" data-i="${i}" value="${l.plan[i] || ""}" placeholder="0">
+            <input inputmode="numeric" data-inc="${li}" data-f="actual" data-i="${i}" value="${l.actual[i] ?? ""}" placeholder="未入力">`).join("")}
+        </div>
+      </details>`
+        )
+        .join("")}
+      <button class="ghost add" id="add-income">＋ 収入を追加</button>
+    </section>
+    <button class="primary" id="save-income">${Number(year)}年の収入を保存</button>`;
+}
+
+// 分類・費目（パパだけ）: 名前・アイコン・区分の変更、追加、削除
+function treeForm() {
+  const cats = state.draft.data;
+  const kindSel = (ci, si, kind) =>
+    `<select data-tc="${ci}" data-ts="${si}" data-f="kind" aria-label="区分">${KINDS.map((k) => `<option value="${k.id}" ${kind === k.id ? "selected" : ""}>${k.name}</option>`).join("")}</select>`;
+  return `
+    <section class="card">
+      <h2>分類・費目</h2>
+      <p class="muted note">費目ごとに区分を選びます。<b>生活費</b>は毎月の予算で、<b>臨時費</b>は年間の予算を月別に割り当てて別枠で、<b>投資</b>は収支の中で投資として見ます。名前を変えても過去の支出はそのまま新しい名前で出ます。消した費目の過去の支出は残ります。</p>
+      ${cats
+        .map((c, ci) => {
+          const count = (k) => c.subs.filter((x) => x.kind === k).length;
+          const badges = KINDS.filter((k) => k.id !== "living" && count(k.id)).map((k) => `<span class="kind-badge ${k.id}">${k.short}${count(k.id)}</span>`).join("");
+          return `<details class="tree-cat" ${dk(`tc:${c.id ?? `new${ci}`}`)}>
+        <summary><span class="nm">${esc(c.icon)} ${esc(c.name)}</span><span class="muted">${c.subs.length}費目 ${badges}</span></summary>
+        <div class="tc-head">
+          <input type="text" class="icon-in" data-tc="${ci}" data-f="icon" value="${esc(c.icon)}" aria-label="アイコン" maxlength="4">
+          <input type="text" data-tc="${ci}" data-f="name" value="${esc(c.name)}" aria-label="分類の名前" maxlength="20">
+        </div>
+        ${c.subs
+          .map(
+            (x, si) => `<div class="ts-row">
+          <input type="text" data-tc="${ci}" data-ts="${si}" data-f="name" value="${esc(x.name)}" aria-label="費目の名前" maxlength="20">
+          ${kindSel(ci, si, x.kind)}
+          <button class="del" data-delsub="${ci}/${si}" aria-label="${esc(x.name)}を削除">✕</button>
+        </div>`
+          )
+          .join("")}
+        <div class="tc-actions"><button class="ghost add" data-addsub="${ci}">＋ 費目を追加</button><button class="ghost danger" data-delcat="${ci}">この分類を削除</button></div>
+      </details>`;
+        })
+        .join("")}
+      <button class="ghost add" id="add-cat">＋ 分類を追加</button>
+    </section>
+    <button class="primary" id="save-tree">分類・費目を保存</button>`;
+}
+
+// 設定画面の入力・ボタン
+function bindSettings() {
+  app.querySelectorAll("[data-setview]").forEach((b) => b.addEventListener("click", () => openSettings(b.dataset.setview)));
+  app.querySelectorAll("details[data-dk]").forEach((el) => el.addEventListener("toggle", () => (el.open ? openKeys.add(el.dataset.dk) : openKeys.delete(el.dataset.dk))));
+  const D = state.draft?.data;
+  if (!D) return;
+  const on = (sel, ev, fn) => app.querySelectorAll(sel).forEach((el) => el.addEventListener(ev, () => fn(el)));
+  const redraw = () => {
+    const y = scrollY;
+    render();
+    scrollTo(0, y);
+  };
+
+  if (state.setView === "budget") {
+    on("[data-b]", "input", (el) => {
+      const c = D[Number(el.dataset.b)];
+      c[el.dataset.f] = el.dataset.f === "budget" ? numVal(el.value) : el.value;
+      const t = budgetTotals({ categories: D });
+      $("#total-daily").textContent = yen(t.daily);
+      $("#total-fixed").textContent = yen(t.fixed);
+      $("#total-invest").textContent = yen(t.invest);
+    });
+    on("select[data-b]", "change", (el) => {
+      D[Number(el.dataset.b)].kind = el.value;
+      redraw();
+    });
+    on("[data-delfixed]", "click", (el) => {
+      const c = D[Number(el.dataset.delfixed)];
+      if (!confirm(`固定費「${c.name}」を消しますか？（保存するまで反映されません）`)) return;
+      D.splice(Number(el.dataset.delfixed), 1);
+      redraw();
+    });
+    $("#add-fixed")?.addEventListener("click", () => {
+      D.push({ id: `f${Date.now().toString(36)}`, name: "新しい固定費", icon: "📌", group: "fixed", kind: "living", budget: 0, note: "" });
+      redraw();
+    });
+    $("#save-budget")?.addEventListener("click", () =>
+      saveSetting("/api/budget", { month: state.month, categories: D.map((c) => ({ ...c, name: c.name.trim() || "固定費" })) }, "予算を保存しました")
+    );
+  }
+
+  if (state.setView === "special") {
+    const total = (key) => (D.plan[key] ?? []).reduce((a, v) => a + v, 0);
+    on("[data-sp]", "input", (el) => {
+      const key = el.dataset.sp;
+      (D.plan[key] ??= Array(12).fill(0))[Number(el.dataset.i)] = numVal(el.value);
+      app.querySelector(`[data-sptotal="${CSS.escape(key)}"]`).textContent = yen(total(key));
+      $("#sp-all").textContent = yen(Object.keys(D.plan).reduce((a, k) => a + total(k), 0));
+    });
+    on("[data-spnote]", "input", (el) => (D.notes[el.dataset.spnote] = el.value));
+    $("#save-special")?.addEventListener("click", () => saveSetting("/api/special", { year: state.month.slice(0, 4), ...D }, "臨時費の予算を保存しました"));
+  }
+
+  if (state.setView === "income") {
+    on("[data-inc]", "input", (el) => {
+      const l = D[Number(el.dataset.inc)];
+      const f = el.dataset.f;
+      if (f === "name") l.name = el.value;
+      else l[f][Number(el.dataset.i)] = f === "actual" && el.value.trim() === "" ? null : numVal(el.value);
+      if (f === "plan") {
+        app.querySelector(`[data-inctotal="${el.dataset.inc}"]`).textContent = yen(l.plan.reduce((a, v) => a + v, 0));
+        $("#inc-plan").textContent = yen(D.reduce((a, x) => a + x.plan.reduce((b, v) => b + v, 0), 0));
+      }
+    });
+    on("[data-delinc]", "click", (el) => {
+      const l = D[Number(el.dataset.delinc)];
+      if (!confirm(`収入「${l.name}」を消しますか？（保存するまで反映されません）`)) return;
+      D.splice(Number(el.dataset.delinc), 1);
+      redraw();
+    });
+    $("#add-income")?.addEventListener("click", () => {
+      D.push({ name: "新しい収入", icon: "💰", plan: Array(12).fill(0), actual: Array(12).fill(null) });
+      openKeys.add(`inc:${D.length - 1}`);
+      redraw();
+    });
+    $("#save-income")?.addEventListener("click", () => saveSetting("/api/income", { year: state.month.slice(0, 4), lines: D }, "収入を保存しました"));
+  }
+
+  if (state.setView === "tree") {
+    on("[data-tc]", "input", (el) => {
+      const c = D[Number(el.dataset.tc)];
+      const target = el.dataset.ts != null ? c.subs[Number(el.dataset.ts)] : c;
+      target[el.dataset.f] = el.value;
+    });
+    on("select[data-tc]", "change", () => redraw()); // 区分の数のバッジを更新
+    on("[data-delsub]", "click", (el) => {
+      const [ci, si] = el.dataset.delsub.split("/").map(Number);
+      const c = D[ci];
+      if (c.subs.length <= 1) return toast("分類には費目を1つ以上残してください。分類ごと消すときは「この分類を削除」", true);
+      if (!confirm(`費目「${c.subs[si].name}」を消しますか？（これまでの支出は残ります。保存するまで反映されません）`)) return;
+      c.subs.splice(si, 1);
+      redraw();
+    });
+    on("[data-addsub]", "click", (el) => {
+      const c = D[Number(el.dataset.addsub)];
+      c.subs.push({ name: `新しい費目${c.subs.length + 1}`, kind: "living" });
+      redraw();
+      const inputs = app.querySelectorAll(`[data-tc="${el.dataset.addsub}"][data-ts][data-f="name"]`);
+      inputs[inputs.length - 1]?.select();
+    });
+    on("[data-delcat]", "click", (el) => {
+      const c = D[Number(el.dataset.delcat)];
+      if (!confirm(`分類「${c.name}」と、その中の費目を消しますか？（これまでの支出は残ります。保存するまで反映されません）`)) return;
+      D.splice(Number(el.dataset.delcat), 1);
+      redraw();
+    });
+    $("#add-cat")?.addEventListener("click", () => {
+      D.push({ name: "新しい分類", icon: "📁", subs: [{ name: "新しい費目", kind: "living" }] });
+      openKeys.add(`tc:new${D.length - 1}`);
+      redraw();
+    });
+    $("#save-tree")?.addEventListener("click", () => saveSetting("/api/tree", { tree: { cats: D } }, "分類・費目を保存しました"));
+  }
+}
+
+async function saveSetting(path, body, done) {
+  const btn = app.querySelector(".primary");
+  if (btn) btn.disabled = true;
   try {
-    await api("/api/budget", { method: "PUT", body: { month: state.month, categories } });
-    toast("予算を保存しました");
+    await api(path, { method: "PUT", body });
+    state.draft = null;
+    toast(done);
     await refresh();
   } catch (e) {
     toast(e.message, true);
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -438,21 +1009,23 @@ async function removeExpense(id) {
 }
 
 // ---------------- 入力シート ----------------
-function openAdd(categoryId) {
+function openAdd(categoryId, subId) {
   const s = summarize(state.data);
-  let selected = categoryId ?? load("lastCat") ?? s.living[0]?.id;
-  if (!s.living.some((c) => c.id === selected)) selected = s.living[0]?.id;
+  // 分類は設定の一覧（今ある分類すべて）。生活費の予算の行があれば残りを出す
+  const cats = ix.cats.map((c) => ({ ...c, line: s.living.find((l) => l.id === c.id) ?? null }));
+  let selected = categoryId ?? load("lastCat") ?? cats[0]?.id;
+  if (!ix.activeCat(selected)) selected = cats[0]?.id;
   // 費目（中項目）: 分類ごとに前回選んだもの → 分類のいつもの費目
   const subFor = (cat) => {
     const last = load(`lastSub:${cat}`);
-    return isSub(cat, last) ? last : defaultSub(cat);
+    return ix.isSub(cat, last) ? last : ix.defaultSub(cat);
   };
-  let selectedSub = subFor(selected);
+  let selectedSub = ix.isSub(selected, subId) ? subId : subFor(selected);
   // 支払方法: 前回と同じ（初めてはカード）
   let payment = isPayment(load("lastPay")) ? load("lastPay") : "card";
   // 予算のある分類だけ最初に並べ、残りは「ほかの分類」で開く（スマホで画面が長くならないように）
-  const main = s.living.filter((c) => c.budget > 0 || c.spent > 0);
-  const more = s.living.filter((c) => !main.includes(c));
+  const main = cats.filter((c) => c.line && (c.line.budget > 0 || c.line.spent > 0));
+  const more = cats.filter((c) => !main.includes(c));
   const catBtn = (c) => `<button type="button" data-pick="${c.id}" aria-pressed="${c.id === selected}"><span>${c.icon}</span>${esc(c.name)}</button>`;
   const thisMonth = todayJst().slice(0, 7) === state.month;
   const defaultDate = thisMonth ? todayJst() : `${state.month}-01`;
@@ -497,11 +1070,18 @@ function openAdd(categoryId) {
     const n = Number(digits || 0);
     $("#amount", bg).textContent = yen(n);
     saveBtn.disabled = !n;
-    const c = s.living.find((x) => x.id === selected);
-    const after = c.rest - n;
     const el = $("#after", bg);
     const fmt = (v) => (v < 0 ? `${yen(-v)}超え` : `残り${yen(v)}`);
-    el.textContent = `${c.name}: ${fmt(c.rest)}${n ? ` → ${fmt(after)}` : ""}`;
+    const kind = ix.kindOf(selected, selectedSub);
+    // 生活費は分類の残り、臨時費はこの月の予定の残り、投資は残りを出さない
+    const c = kind === "living" ? cats.find((x) => x.id === selected)?.line : kind === "special" ? specialLine() : null;
+    if (!c) {
+      el.textContent = kind === "invest" ? "投資として記録します（生活費には入りません）" : "";
+      el.className = "after num";
+      return;
+    }
+    const after = c.rest - n;
+    el.textContent = `${kind === "special" ? "臨時費 " : ""}${c.name}: ${fmt(c.rest)}${n ? ` → ${fmt(after)}` : ""}`;
     el.className = `after num ${after < 0 ? "over" : after < c.budget * 0.2 ? "warn" : ""}`;
   };
   bg.addEventListener("click", (e) => e.target === bg && close());
@@ -513,12 +1093,20 @@ function openAdd(categoryId) {
       update();
     })
   );
-  // 分類を選ぶと、その分類の費目が並ぶ（MFと同じ2段階）。費目は前回のものが選ばれた状態になる
+  // 臨時費の費目: この月の予定と使った額（予定が無ければ予定0として残りを出す）
+  const specialLine = () => {
+    const x = s.special.find((v) => v.cid === selected && v.sid === selectedSub);
+    const plan = x?.plan ?? 0;
+    return { name: ix.subName(selected, selectedSub), budget: plan, rest: plan - (x?.spent ?? 0) };
+  };
+  // 分類を選ぶと、その分類の費目が並ぶ（MFと同じ2段階）。費目は前回のものが選ばれた状態になる。臨時費・投資の費目には印をつける
   const renderSubs = () => {
-    const subs = categoryOf(selected)?.subs ?? [];
+    const subs = ix.activeCat(selected)?.subs ?? [];
     const row = $("#sub-row", bg);
     row.hidden = !subs.length;
-    row.innerHTML = subs.map((n) => `<button type="button" data-sub="${esc(n)}" aria-pressed="${n === selectedSub}">${esc(n)}</button>`).join("");
+    row.innerHTML = subs
+      .map((x) => `<button type="button" data-sub="${esc(x.id)}" aria-pressed="${x.id === selectedSub}">${esc(x.name)}${x.kind !== "living" ? `<span class="kind-badge ${x.kind}">${kindName(x.kind)}</span>` : ""}</button>`)
+      .join("");
     row.querySelectorAll("[data-sub]").forEach((b) =>
       b.addEventListener("click", () => {
         userPicked = true;
@@ -528,13 +1116,14 @@ function openAdd(categoryId) {
     );
     row.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "center" });
   };
-  const pickSub = (name) => {
-    selectedSub = name;
-    $("#sub-row", bg).querySelectorAll("[data-sub]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.sub === name)));
+  const pickSub = (id) => {
+    selectedSub = id;
+    $("#sub-row", bg).querySelectorAll("[data-sub]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.sub === id)));
+    update();
   };
   const pick = (id, sub) => {
     selected = id;
-    selectedSub = isSub(id, sub) ? sub : subFor(id);
+    selectedSub = ix.isSub(id, sub) ? sub : subFor(id);
     bg.querySelectorAll("[data-pick]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.pick === id)));
     if (more.some((c) => c.id === id)) showMore();
     renderSubs();
@@ -563,16 +1152,17 @@ function openAdd(categoryId) {
     el.textContent = msg ?? "";
     el.classList.toggle("over", bad);
   };
-  const catName = (id) => s.living.find((c) => c.id === id)?.name ?? "";
-  const label = () => (selectedSub && selectedSub !== catName(selected) ? `${catName(selected)} › ${selectedSub}` : catName(selected));
+  const catName = (id) => ix.cat(id)?.name ?? "";
+  const subName = () => ix.subName(selected, selectedSub);
+  const label = () => (selectedSub && subName() !== catName(selected) ? `${catName(selected)} › ${subName()}` : catName(selected));
   // 分類・費目の決め方: 夫婦が直して覚えた店 → AIの判断 → よくある店の一覧
   const autoPick = (receipt) => {
-    const g = guessCategory(receipt, state.data.rules, s.living.map((c) => c.id));
+    const g = guessCategory(receipt, state.data.rules, cats.map((c) => c.id));
     if (g?.reason === "learned") {
       pick(g.categoryId, g.subId);
       return `前回にならって「${label()}」にしました`;
     }
-    if (receipt.categoryId && s.living.some((c) => c.id === receipt.categoryId)) {
+    if (receipt.categoryId && ix.activeCat(receipt.categoryId)) {
       pick(receipt.categoryId, receipt.subId);
       return `AIが「${label()}」と判断しました`;
     }
@@ -656,8 +1246,17 @@ function openAdd(categoryId) {
       close();
       state.month = r.month;
       await refresh();
-      const c = summarize(state.data).cats.find((x) => x.id === selected);
-      if (c) toast(c.rest < 0 ? `⚠️ ${c.name}が予算を${yen(-c.rest)}超えました` : `記録しました。${c.name} 残り${yen(c.rest)}`, c.rest < 0);
+      const kind = ix.kindOf(selected, selectedSub);
+      const after = summarize(state.data);
+      if (kind === "invest") toast("投資として記録しました");
+      else if (kind === "special") {
+        const x = after.special.find((v) => v.cid === selected && v.sid === selectedSub);
+        const rest = (x?.plan ?? 0) - (x?.spent ?? 0);
+        toast(rest < 0 ? `臨時費として記録しました。${subName()}は今月の予定を${yen(-rest)}超えています` : `臨時費として記録しました。${subName()} 今月の予定の残り${yen(rest)}`, rest < 0 && x?.plan > 0);
+      } else {
+        const c = after.cats.find((x) => x.id === selected);
+        if (c) toast(c.rest < 0 ? `⚠️ ${c.name}が予算を${yen(-c.rest)}超えました` : `記録しました。${c.name} 残り${yen(c.rest)}`, c.rest < 0);
+      }
     } catch (e) {
       toast(e.message, true);
       saveBtn.disabled = false;
@@ -679,7 +1278,7 @@ function toast(msg, bad = false) {
 }
 
 // アプリに戻ってきたとき・1分ごとに最新化（夫婦の入力をすぐ反映）
-const canAutoRefresh = () => document.visibilityState === "visible" && state.token && state.tab !== "budget" && !document.querySelector(".sheet-bg");
+const canAutoRefresh = () => document.visibilityState === "visible" && state.token && state.tab !== "settings" && !document.querySelector(".sheet-bg");
 document.addEventListener("visibilitychange", () => canAutoRefresh() && refresh());
 setInterval(() => canAutoRefresh() && refresh(), 60_000);
 

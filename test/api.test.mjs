@@ -74,7 +74,10 @@ test("予算はマネーフォワードの分類（大項目）ごと。生活�
   assert.deepEqual(living.map((c) => c.name).slice(0, 4), ["食費", "日用品", "趣味・娯楽", "交際費"]);
   assert.equal(living.length, 17);
   assert.equal(living.find((c) => c.id === "cash").budget, 30000); // おこづかい → 現金・カード > おこずかい
-  assert.equal(data.budget.v, 2);
+  assert.equal(data.budget.v, 3);
+  // 固定費には区分が付く（NISA積立は投資）
+  assert.equal(data.budget.categories.find((c) => c.id === "nisa").kind, "invest");
+  assert.equal(data.budget.categories.find((c) => c.id === "loan").kind, "living");
 });
 
 test("不正な入力は断る", async () => {
@@ -272,7 +275,7 @@ test("以前の形（費目1階層）の月を開くと、予算・支出・学�
   const e1 = await store.addExpense("2026-10", { amount: 500, categoryId: "food", memo: "セブン-イレブン", date: "2026-10-02", by: "wife" });
   const e2 = await store.addExpense("2026-10", { amount: 3000, categoryId: "allowance", memo: "", date: "2026-10-03", by: "wife" });
   const m = await call("GET", "/api/month", { token: t, q: { m: "2026-10" } });
-  assert.equal(m.data.budget.v, 2);
+  assert.equal(m.data.budget.v, 3);
   const got = Object.fromEntries(m.data.expenses.map((e) => [e.id, e]));
   assert.equal(got[e1.id].subId, "その他食費");
   assert.equal(got[e2.id].categoryId, "cash");
@@ -281,4 +284,148 @@ test("以前の形（費目1階層）の月を開くと、予算・支出・学�
   const raw = await store.listExpenses("2026-10");
   assert.ok(raw.every((e) => e.subId));
   assert.equal((await store.getBudget("2026-10")).v, 2);
+});
+
+test("費目の3区分: 臨時費・投資の費目は生活費の集計に入らない", async () => {
+  const t = await login("wife");
+  const add = (b) => call("POST", "/api/expenses", { token: t, body: { amount: 1000, date: "2029-08-10", ...b } });
+  await add({ categoryId: "food", subId: "外食", amount: 3000 });
+  await add({ categoryId: "transport", subId: "帰省", amount: 40000 }); // 臨時費
+  await add({ categoryId: "transport", subId: "電車", amount: 500 });
+  await add({ categoryId: "other", subId: "積立NISA・投信", amount: 50000 }); // 投資
+  const m = await call("GET", "/api/month", { token: t, q: { m: "2029-08" } });
+  const kinds = Object.fromEntries(m.data.tree.cats.find((c) => c.id === "transport").subs.map((x) => [x.id, x.kind]));
+  assert.equal(kinds["帰省"], "special");
+  assert.equal(kinds["電車"], "living");
+  const r = await call("GET", "/api/report", { token: t, q: { m: "2029-08" } });
+  const aug = r.data.months.at(-1);
+  assert.equal(aug.spent.transport, 500);
+  assert.equal(aug.spent.other, undefined);
+  assert.deepEqual(aug.special, { "transport/帰省": 40000 });
+  assert.deepEqual(aug.invest, { "other/積立NISA・投信": 50000 });
+});
+
+test("臨時費の年間予算（月別）と年間の累計。収入はパパだけ", async () => {
+  const me = await login("husband");
+  const wife = await login("wife");
+  const plan = { "transport/帰省": [0, 0, 0, 0, 0, 0, 0, 80000, 0, 0, 0, 80000], "tax/固定資産税": [0, 0, 0, 0, 100000, 0, 0, 0, 0, 0, 0, 0] };
+  assert.equal((await call("PUT", "/api/special", { token: wife, body: { year: "2029", plan } })).status, 403);
+  const sp = await call("PUT", "/api/special", { token: me, body: { year: "2029", plan, notes: { "transport/帰省": "お盆と年末" } } });
+  assert.equal(sp.status, 200);
+  assert.equal(sp.data.plan["transport/帰省"][7], 80000);
+  assert.equal((await call("PUT", "/api/special", { token: me, body: { year: "2029", plan: { "food/ない費目": Array(12).fill(1) } } })).status, 400);
+  // 次の年は保存するまで前の年の予算をそのまま使う
+  const next = await call("GET", "/api/month", { token: wife, q: { m: "2030-08" } });
+  assert.equal(next.data.special.plan["transport/帰省"][7], 80000);
+  assert.equal(next.data.special.copiedFrom, "2029");
+
+  // 収入: ママは見られない・変えられない
+  assert.equal((await call("GET", "/api/income", { token: wife, q: { y: "2029" } })).status, 403);
+  const inc = await call("GET", "/api/income", { token: me, q: { y: "2029" } });
+  assert.deepEqual(inc.data.lines.map((l) => l.name), ["給与", "賞与", "家賃収入", "その他の収入"]);
+  const lines = inc.data.lines.map((l) => (l.id === "salary" ? { ...l, plan: Array(12).fill(500000), actual: [510000, ...Array(11).fill(null)] } : l));
+  lines.push({ name: "副業", plan: Array(12).fill(10000), actual: Array(12).fill(null) });
+  assert.equal((await call("PUT", "/api/income", { token: wife, body: { year: "2029", lines } })).status, 403);
+  const saved = await call("PUT", "/api/income", { token: me, body: { year: "2029", lines } });
+  assert.equal(saved.status, 200);
+  assert.ok(saved.data.lines.at(-1).id.startsWith("i-"));
+
+  // 年間: 8月は帰省40000（予定80000）、生活費3500、投資は固定費のNISA + 入力した50000
+  const y = await call("GET", "/api/year", { token: me, q: { y: "2029" } });
+  assert.equal(y.status, 200);
+  const aug = y.data.months[7];
+  assert.equal(aug.budget.special, 80000);
+  assert.equal(aug.actual.special, 40000);
+  assert.equal(aug.actual.daily, 3500);
+  assert.equal(aug.budget.invest, 100000);
+  assert.equal(aug.actual.invest, aug.started ? 150000 : 50000);
+  assert.equal(y.data.months[0].budget.income, 510000);
+  assert.equal(y.data.months[0].actual.income, 510000);
+  assert.equal(y.data.months[1].actual.income, null); // 未入力
+  const kisei = y.data.special.find((x) => x.key === "transport/帰省");
+  assert.equal(kisei.name, "帰省");
+  assert.equal(kisei.actual[7], 40000);
+  assert.equal(kisei.note, "お盆と年末");
+  // ママには収入を返さない
+  const yw = await call("GET", "/api/year", { token: wife, q: { y: "2029" } });
+  assert.equal(yw.data.income, undefined);
+  assert.equal(yw.data.months[0].budget.income, undefined);
+  assert.equal(yw.data.months[0].actual.income, undefined);
+});
+
+test("分類・費目の追加・名前の変更・区分の変更・削除（パパだけ）", async () => {
+  const me = await login("husband");
+  const wife = await login("wife");
+  const { data } = await call("GET", "/api/month", { token: me, q: { m: "2029-09" } });
+  const old = await call("POST", "/api/expenses", { token: wife, body: { amount: 700, categoryId: "daily", subId: "タバコ", date: "2029-09-01" } });
+  const cats = structuredClone(data.tree.cats);
+  const food = cats.find((c) => c.id === "food");
+  food.subs.find((x) => x.id === "外食").name = "レストラン";
+  const daily = cats.find((c) => c.id === "daily");
+  daily.subs = daily.subs.filter((x) => x.id !== "タバコ"); // 削除
+  cats.find((c) => c.id === "tax").subs.push({ name: "ふるさと納税", kind: "special" }); // 追加
+  cats.find((c) => c.id === "hobby").subs.find((x) => x.id === "ゴルフ").kind = "special"; // 区分の変更
+  cats.push({ name: "ペット", icon: "🐶", subs: [{ name: "フード", kind: "living" }, { name: "病院", kind: "special" }] }); // 分類の追加
+  const without = cats.filter((c) => c.id !== "insure"); // 分類の削除
+
+  assert.equal((await call("PUT", "/api/tree", { token: wife, body: { tree: { cats: without } } })).status, 403);
+  const dup = structuredClone(without);
+  dup[0].subs.push({ name: "食料品", kind: "living" });
+  assert.equal((await call("PUT", "/api/tree", { token: me, body: { tree: { cats: dup } } })).status, 400); // 同じ名前の費目
+  const r = await call("PUT", "/api/tree", { token: me, body: { tree: { cats: without } } });
+  assert.equal(r.status, 200);
+  const tree = r.data.tree;
+  const by = (id) => tree.cats.find((c) => c.id === id);
+  assert.equal(by("food").subs.find((x) => x.id === "外食").name, "レストラン"); // id はそのまま
+  assert.equal(by("daily").subs.find((x) => x.id === "タバコ").deleted, true); // 消した費目は残る
+  assert.equal(by("insure").deleted, true);
+  const furusato = by("tax").subs.find((x) => x.name === "ふるさと納税");
+  assert.ok(furusato.id.startsWith("n-"));
+  const pet = tree.cats.find((c) => c.name === "ペット");
+  assert.ok(pet.id.startsWith("c-"));
+
+  // 消した費目には入力できない。足した分類・費目には入力できる
+  assert.equal((await call("POST", "/api/expenses", { token: wife, body: { amount: 100, categoryId: "daily", subId: "タバコ", date: "2029-09-02" } })).status, 400);
+  assert.equal((await call("POST", "/api/expenses", { token: wife, body: { amount: 100, categoryId: "insure", date: "2029-09-02" } })).status, 400);
+  const p1 = await call("POST", "/api/expenses", { token: wife, body: { amount: 3000, categoryId: pet.id, date: "2029-09-02" } });
+  assert.equal(p1.status, 201);
+  assert.equal(p1.data.expense.subId, pet.subs[0].id);
+  await call("POST", "/api/expenses", { token: wife, body: { amount: 8000, categoryId: pet.id, subId: pet.subs[1].id, date: "2029-09-03" } });
+  await call("POST", "/api/expenses", { token: wife, body: { amount: 5000, categoryId: "tax", subId: furusato.id, date: "2029-09-03" } });
+
+  // 予算: 新しい分類の行ができ、消した分類の行は消える。以前の支出は消えずに残る
+  const m = await call("GET", "/api/month", { token: wife, q: { m: "2029-09" } });
+  const lines = m.data.budget.categories;
+  assert.ok(lines.some((l) => l.id === pet.id && l.group === "living"));
+  assert.ok(!lines.some((l) => l.id === "insure"));
+  assert.ok(m.data.expenses.some((e) => e.id === old.data.expense.id && e.subId === "タバコ"));
+  // レポート: ペットの病院・ふるさと納税は臨時費、ペットのフードは生活費
+  const rep = await call("GET", "/api/report", { token: wife, q: { m: "2029-09" } });
+  const sep = rep.data.months.at(-1);
+  assert.equal(sep.spent[pet.id], 3000);
+  assert.equal(sep.special[`${pet.id}/${pet.subs[1].id}`], 8000);
+  assert.equal(sep.special[`tax/${furusato.id}`], 5000);
+
+  // AIのレシート読み取りの選択肢も新しい一覧（消した費目は出ない、新しい費目は出る）
+  const { categoryChoices } = await import("../src/server/ocr.mjs");
+  const { treeIndex } = await import("../src/web/categories.mjs");
+  const values = categoryChoices(treeIndex(tree).cats).map((x) => x.value);
+  assert.ok(values.includes(`${pet.id}/${pet.subs[0].id}`) && !values.includes("daily/タバコ") && !values.some((v) => v.startsWith("insure/")));
+
+  // 元に戻す（ほかのテストに影響しないように）: 消した分類・費目も、送れば戻せる
+  const restore = structuredClone(tree.cats).map((c) => ({ ...c, deleted: false, subs: c.subs.map((x) => ({ ...x, deleted: false })) }));
+  assert.equal((await call("PUT", "/api/tree", { token: me, body: { tree: { cats: restore } } })).status, 200);
+});
+
+test("固定費は追加・削除・区分の変更ができる（投資の行は投資として数える）", async () => {
+  const me = await login("husband");
+  const { data } = await call("GET", "/api/month", { token: me, q: { m: "2029-10" } });
+  const categories = data.budget.categories.filter((c) => c.id !== "proptax");
+  categories.push({ id: "ideco", name: "iDeCo", icon: "📈", group: "fixed", kind: "invest", budget: 23000, note: "" });
+  assert.equal((await call("PUT", "/api/budget", { token: me, body: { month: "2029-10", categories } })).status, 200);
+  const y = await call("GET", "/api/year", { token: me, q: { y: "2029" } });
+  assert.equal(y.data.months[9].budget.invest, 123000);
+  const m = await call("GET", "/api/month", { token: me, q: { m: "2029-10" } });
+  assert.ok(!m.data.budget.categories.some((c) => c.id === "proptax"));
+  assert.equal(m.data.budget.categories.find((c) => c.id === "ideco").kind, "invest");
 });

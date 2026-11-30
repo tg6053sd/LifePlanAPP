@@ -55,8 +55,13 @@ async function controlClient(region) {
 
 // 選ばせる「分類/費目」の一覧（例: food/食料品）。ATM引き出しなど、レシートに出ないものは除く
 const NOT_ON_RECEIPT = new Set(["ATM引き出し", "カード引き落とし", "使途不明金", "おこずかい", "自動車ローン", "ローン返済", "積立NISA・投信"]);
+// categories: [{ id, name, subs: [{ id, name }] }]（設定画面の分類・費目）。subs が無ければ初期の一覧を使う
 export const categoryChoices = (categories) =>
-  categories.flatMap((c) => (categoryOf(c.id)?.subs ?? []).filter((s) => !NOT_ON_RECEIPT.has(s)).map((s) => ({ value: `${c.id}/${s}`, label: `${categoryOf(c.id).name} > ${s}` })));
+  categories.flatMap((c) => {
+    const subs = c.subs ?? (categoryOf(c.id)?.subs ?? []).map((n) => ({ id: n, name: n }));
+    const name = c.name ?? categoryOf(c.id)?.name ?? c.id;
+    return subs.filter((s) => !NOT_ON_RECEIPT.has(s.name)).map((s) => ({ value: `${c.id}/${s.id}`, label: `${name} > ${s.name}` }));
+  });
 
 const SCHEMA = (choices) => ({
   type: "object",

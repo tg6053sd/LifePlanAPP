@@ -23,6 +23,6 @@ export const DEFAULT_CATEGORIES = [
 ];
 
 export const MEMBERS = {
-  husband: { id: "husband", name: "サカイ", admin: true },
-  wife: { id: "wife", name: "妻", admin: false },
+  husband: { id: "husband", name: "パパ", admin: true },
+  wife: { id: "wife", name: "ママ", admin: false },
 };

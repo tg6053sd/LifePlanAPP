@@ -91,7 +91,7 @@ async function route(event) {
   }
 
   if (method === "PUT" && path === "/api/budget") {
-    if (!me.admin) throw new HttpError(403, "予算の変更はサカイさんだけができます");
+    if (!me.admin) throw new HttpError(403, "予算の変更はパパだけができます");
     const month = monthParam(body.month);
     const categories = validateCategories(body.categories);
     await store.putBudget(month, { categories, updatedAt: new Date().toISOString(), updatedBy: me.id });

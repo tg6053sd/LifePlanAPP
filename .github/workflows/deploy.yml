@@ -135,3 +135,30 @@ jobs:
           echo "## アプリのURL" >> "$GITHUB_STEP_SUMMARY"
           echo "$URL" >> "$GITHUB_STEP_SUMMARY"
           echo "iPhoneのSafariで開き、共有ボタン →「ホーム画面に追加」" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: レシートのAI読み取りを見本で確認（失敗してもデプロイは成功のまま）
+        env:
+          PASS: ${{ secrets.APP_PASSCODE }}
+        run: |
+          set +e
+          call() { # $1 = イベントJSON → 関数URLと同じ形で直接呼び出す
+            printf '%s' "$1" > /tmp/event.json
+            aws lambda invoke --function-name kakeibo-app --cli-binary-format raw-in-base64-out \
+              --payload fileb:///tmp/event.json /tmp/out.json > /dev/null && cat /tmp/out.json
+          }
+          LOGIN=$(jq -cn --arg p "$PASS" '{rawPath:"/api/login",requestContext:{http:{method:"POST"}},headers:{},body:({member:"husband",passcode:$p}|tojson)}')
+          TOKEN=$(call "$LOGIN" | jq -r '.body | fromjson | .token')
+          echo "::add-mask::$TOKEN"
+          IMG=$(base64 -w0 test/fixtures/receipt-sample.jpg)
+          EVENT=$(jq -cn --arg t "$TOKEN" --arg img "$IMG" '{rawPath:"/api/receipt",requestContext:{http:{method:"POST"}},headers:{authorization:("Bearer "+$t)},body:({image:$img,mediaType:"image/jpeg"}|tojson)}')
+          START=$(($(date +%s) * 1000))
+          RES=$(call "$EVENT")
+          echo "見本レシートの結果（正解: 1399円・2026-11-28・ライフ 流山おおたかの森店・food）"
+          echo "$RES" | jq -r '"status=\(.statusCode) \(.body)"'
+          if [ "$(echo "$RES" | jq -r .statusCode)" != "200" ]; then
+            echo "::warning::AIでのレシート読み取りに失敗しました。下のログを確認してください"
+            sleep 5
+            aws logs filter-log-events --log-group-name /aws/lambda/kakeibo-app --start-time "$START" \
+              --filter-pattern '"receipt ocr failed"' --query 'events[].message' --output text | head -20
+          fi
+          exit 0

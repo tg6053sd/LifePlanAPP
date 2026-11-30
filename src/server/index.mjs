@@ -7,8 +7,8 @@ import { checkPasscode, issueToken, verifyToken } from "./auth.mjs";
 import { shopKey, findDate } from "../web/receipt-parse.mjs";
 import { readReceiptImage } from "./ocr.mjs";
 
-// AIでのレシート読み取りは月にこの回数まで（1回 約1.5円 → 150回で約230円）
-const OCR_MONTHLY_LIMIT = Number(process.env.OCR_MONTHLY_LIMIT || 150);
+// AIでのレシート読み取りは月にこの回数まで（1回 約2.5円 → 120回で約300円）
+const OCR_MONTHLY_LIMIT = Number(process.env.OCR_MONTHLY_LIMIT || 120);
 
 const store = createStore();
 
@@ -107,7 +107,8 @@ async function route(event) {
       r = await readReceiptImage({ image, mediaType, categories, today });
     } catch (err) {
       console.error("receipt ocr failed", err?.status, err?.name, err?.message);
-      throw new HttpError(502, "AIでの読み取りに失敗しました");
+      // 原因が分かるよう、種類だけ画面に出す（403=権限、404=モデル、408/タイムアウト など）
+      throw new HttpError(502, `AIでの読み取りに失敗しました（${err?.status ?? err?.name ?? "不明"}）`);
     }
     const total = Number.isInteger(r.total) && r.total > 0 && r.total < 10_000_000 ? r.total : null;
     const date = /^\d{4}-\d{2}-\d{2}$/.test(r.date ?? "") ? findDate([r.date], today) : null;

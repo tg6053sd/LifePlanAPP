@@ -29,7 +29,7 @@ DynamoDB（1テーブル）
 ```
 
 - API Gateway・S3・CloudFront を使わず、AWSの常時無料枠に収まる構成です（費用は [docs/setup-iphone.md](docs/setup-iphone.md#費用の目安月)）
-- レシートの読み取りは **AI（Amazon Bedrock の Claude Sonnet 5、東京リージョン）** で行います。写真は読み取りに使うだけで保存しません。1枚約1.5円、月150回まで（`infra/app.yaml` の `OCR_MONTHLY_LIMIT`、最大約230円）。モデルは同じファイルの `OCR_MODEL` で変更できます
+- レシートの読み取りは **AI（Amazon Bedrock の Claude Sonnet 5、東京リージョン）** で行います。写真は読み取りに使うだけで保存しません。1枚約2.5円、月120回まで（`infra/app.yaml` の `OCR_MONTHLY_LIMIT`、最大約300円）。写真は長辺2576pxまでで送る。モデルは同じファイルの `OCR_MODEL` で変更できます
 - AIが使えないとき（上限に達した・通信エラー）は、iPhoneの中での読み取り（[Tesseract.js](https://github.com/naptha/tesseract.js)）に自動で切り替えます（精度は下がります）
 - 費目の判定は「夫婦が直して覚えた店名」→「AIの判断」→「よくある店・言葉の一覧」（`src/web/receipt-parse.mjs`）の順。覚えた内容は DynamoDB の `PK=RULES` に保存
 - ログインは夫婦共通の合言葉。端末に180日有効のトークンを保存します

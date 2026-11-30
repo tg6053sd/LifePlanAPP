@@ -2,11 +2,12 @@
 // API Gateway・S3・CloudFront を使わないので、AWS の「常時無料枠」だけで動く構成。
 import { readFileSync, readdirSync } from "node:fs";
 import { createStore } from "./store.mjs";
-import { DEFAULT_CATEGORIES, MEMBERS } from "./defaults.mjs";
+import { randomUUID } from "node:crypto";
+import { DEFAULT_CATEGORIES, DEFAULT_INCOME, MEMBERS } from "./defaults.mjs";
 import { checkPasscode, issueToken, verifyToken } from "./auth.mjs";
 import { shopKey, findDate, guessCategory } from "../web/receipt-parse.mjs";
 import { readReceiptImage } from "./ocr.mjs";
-import { categoryOf, isSub, defaultSub, isPayment, migrateBudget, migrateExpense, migrateRule, migrateMonth } from "../web/categories.mjs";
+import { isPayment, isKind, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, treeIndex, normalizeBudget, splitByKind, budgetTotals } from "../web/categories.mjs";
 
 // AIでのレシート読み取りは月にこの回数まで（1回 約2.5円 → 120回で約300円）
 const OCR_MONTHLY_LIMIT = Number(process.env.OCR_MONTHLY_LIMIT || 120);
@@ -77,9 +78,77 @@ async function route(event) {
 
   if (method === "GET" && path === "/api/month") {
     const month = monthParam(q.m);
-    const budget = await budgetFor(month); // 古い形の月なら、ここで予算と支出を新しい形に直す
-    const [expenses, rules] = await Promise.all([store.listExpenses(month), store.listRules()]);
-    return json(200, { month, me, members: Object.values(MEMBERS), budget, expenses: expenses.map(migrateExpense), rules: rules.map(migrateRule) });
+    const [raw, tree] = await Promise.all([budgetFor(month), loadTree()]); // 古い形の月なら、ここで予算と支出を新しい形に直す
+    const ix = treeIndex(tree);
+    const [expenses, rules, special] = await Promise.all([store.listExpenses(month), store.listRules(), specialFor(month.slice(0, 4))]);
+    return json(200, {
+      month,
+      me,
+      members: Object.values(MEMBERS),
+      tree,
+      budget: normalizeBudget(raw, ix),
+      special: { year: month.slice(0, 4), ...special },
+      expenses: expenses.map(migrateExpense),
+      rules: rules.map(migrateRule),
+    });
+  }
+
+  // 年間: 1〜12月の 収入・生活費（日々の分＋固定費）・臨時費・投資 の予算と実績。収入はパパにだけ返す
+  if (method === "GET" && path === "/api/year") {
+    const year = /^\d{4}$/.test(q.y ?? "") ? q.y : todayJst().slice(0, 4);
+    return json(200, await yearReport(year, me));
+  }
+
+  // 設定: 分類・費目（名前・区分・追加・削除）。パパだけ
+  if (method === "PUT" && path === "/api/tree") {
+    if (!me.admin) throw new HttpError(403, "分類・費目の変更はパパだけができます");
+    const tree = validateTree(body.tree, await loadTree());
+    await store.putDoc("SETTINGS", "TREE", { ...tree, updatedAt: new Date().toISOString(), updatedBy: me.id });
+    return json(200, { tree: await loadTree() });
+  }
+
+  // 設定: 臨時費の年間予算（費目ごとに月別の金額）。パパだけ
+  if (method === "PUT" && path === "/api/special") {
+    if (!me.admin) throw new HttpError(403, "臨時費の予算の変更はパパだけができます");
+    const year = yearParam(body.year);
+    const ix = treeIndex(await loadTree());
+    const plan = {};
+    const notes = {};
+    for (const [key, months] of Object.entries(body.plan ?? {})) {
+      const [cid, sid] = splitKey(key);
+      if (!ix.sub(cid, sid)) throw new HttpError(400, "臨時費の費目が見つかりません。画面を開き直してください");
+      const arr = twelve(months, false);
+      if (arr.some((v) => v > 0)) plan[key] = arr;
+    }
+    for (const [key, note] of Object.entries(body.notes ?? {})) if (plan[key] && String(note ?? "").trim()) notes[key] = String(note).trim().slice(0, 60);
+    if (Object.keys(plan).length > 200) throw new HttpError(400, "臨時費の費目が多すぎます");
+    await store.putDoc(`YEAR#${year}`, "SPECIAL", { plan, notes, updatedAt: new Date().toISOString(), updatedBy: me.id });
+    return json(200, { year, ...(await specialFor(year)) });
+  }
+
+  if (method === "GET" && path === "/api/income") {
+    if (!me.admin) throw new HttpError(403, "収入はパパだけが見られます");
+    const year = /^\d{4}$/.test(q.y ?? "") ? q.y : todayJst().slice(0, 4);
+    return json(200, { year, ...(await incomeFor(year)) });
+  }
+
+  // 設定: 収入の予定と実績。パパだけ（ママには見せない）
+  if (method === "PUT" && path === "/api/income") {
+    if (!me.admin) throw new HttpError(403, "収入はパパだけが扱えます");
+    const year = yearParam(body.year);
+    const prev = await incomeFor(year);
+    const known = new Set(prev.lines.map((l) => l.id));
+    if (!Array.isArray(body.lines) || body.lines.length > 20) throw new HttpError(400, "収入の行が正しくありません");
+    const ids = new Set();
+    const lines = body.lines.map((l) => {
+      const name = String(l.name ?? "").trim().slice(0, 20);
+      if (!name) throw new HttpError(400, "収入の名前を入れてください");
+      let id = known.has(l.id) && !ids.has(l.id) ? l.id : `i-${randomUUID().slice(0, 6)}`;
+      ids.add(id);
+      return { id, name, icon: [...String(l.icon ?? "")].slice(0, 2).join(""), plan: twelve(l.plan, false), actual: twelve(l.actual, true) };
+    });
+    await store.putDoc(`YEAR#${year}`, "INCOME", { lines, updatedAt: new Date().toISOString(), updatedBy: me.id });
+    return json(200, { year, ...(await incomeFor(year)) });
   }
 
   // 月次レポート: 選んだ月とその前の月々（既定6か月）について、分類・費目・支払方法ごとの支出と予算を返す
@@ -88,16 +157,20 @@ async function route(event) {
     const n = Math.min(12, Math.max(2, Number(q.n) || 6));
     const months = Array.from({ length: n }, (_, i) => shiftMonth(month, i - n + 1));
     const day = /^\d{1,2}$/.test(q.d ?? "") && q.d >= 1 && q.d <= 31 ? Number(q.d) : 0;
-    const current = await budgetFor(month); // 表示する費目は選んだ月の予算に合わせる
+    const [raw, tree] = await Promise.all([budgetFor(month), loadTree()]); // 表示する費目は選んだ月の予算に合わせる
+    const ix = treeIndex(tree);
+    const current = normalizeBudget(raw, ix);
+    const years = [...new Set(months.map((m) => m.slice(0, 4)))];
+    const specials = Object.fromEntries(await Promise.all(years.map(async (y) => [y, await specialFor(y)])));
     const rows = await Promise.all(
       months.map(async (m) => {
-        const [budget, expenses] = await Promise.all([m === month ? current : store.getBudget(m), store.listExpenses(m)]);
+        const [budget, expenses] = await Promise.all([m === month ? raw : store.getBudget(m), store.listExpenses(m)]);
         // 過去の月は書き換えずに、読むときだけ新しい形（分類・費目・支払方法）にそろえる
         const mm = migrateMonth(budget, expenses);
-        return monthReport(m, mm.budget, mm.expenses, day);
+        return monthReport(m, normalizeBudget(mm.budget, ix), mm.expenses, day, ix, specials[m.slice(0, 4)]);
       })
     );
-    return json(200, { month, categories: current.categories, months: rows });
+    return json(200, { month, tree, categories: current.categories, months: rows });
   }
 
   if (method === "POST" && path === "/api/expenses") {
@@ -105,13 +178,14 @@ async function route(event) {
     if (!Number.isFinite(amount) || amount === 0 || Math.abs(amount) > 10_000_000) throw new HttpError(400, "金額を入れてください");
     const date = /^\d{4}-\d{2}-\d{2}$/.test(body.date ?? "") ? body.date : todayJst();
     const month = date.slice(0, 7);
-    const budget = await budgetFor(month);
+    await budgetFor(month); // その月の予算を作っておく（前の月からコピー）
+    const ix = treeIndex(await loadTree());
     const categoryId = body.categoryId;
-    if (!budget.categories.some((c) => c.id === categoryId && c.group !== "fixed")) throw new HttpError(400, "分類を選んでください");
+    if (!ix.activeCat(categoryId)) throw new HttpError(400, "分類を選んでください");
     // 費目（中項目）は分類に属するものだけ。送られてこなければ分類のいつもの費目にする
     let subId = body.subId ?? null;
-    if (subId != null && !isSub(categoryId, subId)) throw new HttpError(400, "費目を選び直してください");
-    subId ??= defaultSub(categoryId);
+    if (subId != null && !ix.isSub(categoryId, subId)) throw new HttpError(400, "費目を選び直してください");
+    subId ??= ix.defaultSub(categoryId);
     if (body.payment != null && !isPayment(body.payment)) throw new HttpError(400, "支払方法を選び直してください");
     const payment = body.payment ?? null;
     const memo = String(body.memo ?? "").slice(0, 100);
@@ -129,9 +203,9 @@ async function route(event) {
     const today = todayJst();
     if (!(await store.countOcr(today.slice(0, 7), OCR_MONTHLY_LIMIT)))
       throw new HttpError(429, `今月のAI読み取り回数（${OCR_MONTHLY_LIMIT}回）を使い切りました。iPhoneの中での読み取りに切り替えます`);
-    const budget = await budgetFor(today.slice(0, 7));
-    // AIには「分類/費目」の組から選ばせる（生活費の分類だけ。固定費は選ばせない）
-    const categories = budget.categories.filter((c) => c.group !== "fixed" && categoryOf(c.id));
+    const ix = treeIndex(await loadTree());
+    // AIには「分類/費目」の組から選ばせる（今ある分類・費目のうち、投資の費目以外。固定費は選ばせない）
+    const categories = ix.cats.map((c) => ({ ...c, subs: c.subs.filter((x) => x.kind !== "invest") })).filter((c) => c.subs.length);
     let r;
     try {
       r = await readReceiptImage({ image, mediaType, categories, today });
@@ -143,8 +217,8 @@ async function route(event) {
     const total = Number.isInteger(r.total) && r.total > 0 && r.total < 10_000_000 ? r.total : null;
     const date = /^\d{4}-\d{2}-\d{2}$/.test(r.date ?? "") ? findDate([r.date], today) : null;
     const shop = String(r.store ?? "").trim().slice(0, 40);
-    const [catId, sub] = String(r.category ?? "").split("/");
-    const ok = categories.some((c) => c.id === catId) && isSub(catId, sub);
+    const [catId, sub] = splitKey(String(r.category ?? ""));
+    const ok = categories.some((c) => c.id === catId && c.subs.some((x) => x.id === sub));
     const payment = isPayment(r.payment) ? r.payment : null;
     return json(200, { total, date, shop, categoryId: ok ? catId : null, subId: ok ? sub : null, payment, ai: true, model: r.model });
   }
@@ -178,7 +252,7 @@ async function budgetFor(month) {
       // 費目が無かった支出は、メモ（店名）から費目を推測する（分からなければ分類のいつもの費目のまま）
       if (!e.subId && e.memo) {
         const g = guessCategory({ shop: e.memo, text: "" }, [], [m.categoryId]);
-        if (g?.subId && isSub(m.categoryId, g.subId)) m = { ...m, subId: g.subId };
+        if (g?.subId && treeIndex(defaultTree()).isSub(m.categoryId, g.subId)) m = { ...m, subId: g.subId };
       }
       if (m !== e) await store.putExpense(month, m);
     }
@@ -201,8 +275,145 @@ function validateCategories(list) {
     const budget = Math.round(Number(c.budget));
     if (!/^[\w-]+$/.test(id) || ids.has(id) || !name || !Number.isFinite(budget) || budget < 0) throw new HttpError(400, `費目「${name || id}」が正しくありません`);
     ids.add(id);
-    return { id, name, icon: String(c.icon ?? "").slice(0, 4), group: c.group === "fixed" ? "fixed" : "living", budget, note: String(c.note ?? "").slice(0, 60) };
+    const fixed = c.group === "fixed";
+    return { id, name, icon: [...String(c.icon ?? "")].slice(0, 2).join(""), group: fixed ? "fixed" : "living", ...(fixed ? { kind: c.kind === "invest" ? "invest" : "living" } : {}), budget, note: String(c.note ?? "").slice(0, 60) };
   });
+}
+
+// ---------------- 分類・費目、臨時費、収入 ----------------
+async function loadTree() {
+  return (await store.getDoc("SETTINGS", "TREE")) ?? defaultTree();
+}
+
+// 送られてきた分類・費目を検査する。前の一覧にあって送られてこなかったものは「削除」として残す（過去の支出の名前を出すため）
+function validateTree(input, prev) {
+  if (!Array.isArray(input?.cats) || input.cats.length > 40) throw new HttpError(400, "分類が正しくありません");
+  const prevCats = new Map(prev.cats.map((c) => [c.id, c]));
+  const name20 = (v, what) => {
+    const n = String(v ?? "").trim().slice(0, 20);
+    if (!n) throw new HttpError(400, `${what}の名前を入れてください`);
+    return n;
+  };
+  const seenCats = new Set();
+  const cats = input.cats.map((c) => {
+    const old = prevCats.get(c.id);
+    const id = old && !seenCats.has(c.id) ? c.id : `c-${randomUUID().slice(0, 6)}`;
+    seenCats.add(id);
+    const name = name20(c.name, "分類");
+    if (!Array.isArray(c.subs) || c.subs.length > 40) throw new HttpError(400, `「${name}」の費目が正しくありません`);
+    const oldSubs = new Map((old?.subs ?? []).map((x) => [x.id, x]));
+    const seenSubs = new Set();
+    const subs = c.subs.map((x) => {
+      const sid = oldSubs.has(x.id) && !seenSubs.has(x.id) ? x.id : `n-${randomUUID().slice(0, 6)}`;
+      seenSubs.add(sid);
+      const kind = isKind(x.kind) ? x.kind : "living";
+      return { id: sid, name: name20(x.name, "費目"), kind, ...(x.deleted ? { deleted: true } : {}) };
+    });
+    // 前にあって送られてこなかった費目は、削除済みとして残す
+    for (const x of old?.subs ?? []) if (!seenSubs.has(x.id)) subs.push({ ...x, deleted: true });
+    const live = subs.filter((x) => !x.deleted);
+    if (!c.deleted && !live.length) throw new HttpError(400, `「${name}」に費目を1つ以上入れてください`);
+    const dup = live.find((x, i) => live.findIndex((y) => y.name === x.name) !== i);
+    if (dup) throw new HttpError(400, `「${name}」に同じ名前の費目「${dup.name}」が2つあります`);
+    return { id, name, icon: [...String(c.icon ?? "")].slice(0, 2).join("") || "📁", main: old?.main ?? live[0]?.id, subs, ...(c.deleted ? { deleted: true } : {}) };
+  });
+  for (const c of prev.cats) if (!seenCats.has(c.id)) cats.push({ ...c, deleted: true });
+  const live = cats.filter((c) => !c.deleted);
+  if (!live.length) throw new HttpError(400, "分類を1つ以上残してください");
+  const dup = live.find((c, i) => live.findIndex((x) => x.name === c.name) !== i);
+  if (dup) throw new HttpError(400, `同じ名前の分類「${dup.name}」が2つあります`);
+  return { v: 1, cats };
+}
+
+// 臨時費の年間予算。まだ無い年は前の年の予定をそのまま使う（保存はしない。パパが保存したときに作る）
+async function specialFor(year) {
+  const own = await store.getDoc(`YEAR#${year}`, "SPECIAL");
+  const doc = own ?? (await store.getDoc(`YEAR#${Number(year) - 1}`, "SPECIAL"));
+  return { plan: doc?.plan ?? {}, notes: doc?.notes ?? {}, copiedFrom: own || !doc ? null : String(Number(year) - 1) };
+}
+
+// 収入の予定と実績。まだ無い年は前の年の行と予定をコピー（実績は空）
+async function incomeFor(year) {
+  const doc = await store.getDoc(`YEAR#${year}`, "INCOME");
+  if (doc) return { lines: doc.lines };
+  const prev = await store.getDoc(`YEAR#${Number(year) - 1}`, "INCOME");
+  const lines = prev?.lines.map((l) => ({ ...l, actual: Array(12).fill(null) })) ?? DEFAULT_INCOME.map((l) => ({ ...l, plan: Array(12).fill(0), actual: Array(12).fill(null) }));
+  return { lines };
+}
+
+// 12か月分の金額（0以上の整数）。allowNull なら未入力（null）も許す
+function twelve(arr, allowNull) {
+  if (!Array.isArray(arr) || arr.length !== 12) throw new HttpError(400, "12か月分の金額が正しくありません");
+  return arr.map((v) => {
+    if (allowNull && (v === null || v === "")) return null;
+    const n = Math.round(Number(v));
+    if (!Number.isFinite(n) || n < 0 || n > 100_000_000) throw new HttpError(400, "金額が正しくありません");
+    return n;
+  });
+}
+
+// "分類id/費目id"（費目idに / は入らない。分類idは英数字）
+function splitKey(key) {
+  const i = key.indexOf("/");
+  return i < 0 ? [key, ""] : [key.slice(0, i), key.slice(i + 1)];
+}
+
+function yearParam(y) {
+  if (!/^\d{4}$/.test(String(y ?? ""))) throw new HttpError(400, "年が正しくありません");
+  return String(y);
+}
+
+// 予算を勝手に作らずに読む: その月が無ければ前の月々をさかのぼって使う（まだ使い始める前の月は null）
+async function peekBudgets(months) {
+  const stored = await Promise.all(months.map((m) => store.getBudget(m)));
+  let carry = null;
+  for (let i = 1, m = prevMonth(months[0]); i <= 6 && !stored[0] && !carry; i++, m = prevMonth(m)) carry = await store.getBudget(m);
+  return stored.map((b) => (carry = migrateBudget(b) ?? carry));
+}
+
+async function yearReport(year, me) {
+  const months = Array.from({ length: 12 }, (_, i) => `${year}-${String(i + 1).padStart(2, "0")}`);
+  const [tree, budgets, expenses, special, income] = await Promise.all([
+    loadTree(),
+    peekBudgets(months),
+    Promise.all(months.map((m) => store.listExpenses(m))),
+    specialFor(year),
+    me.admin ? incomeFor(year) : null,
+  ]);
+  const ix = treeIndex(tree);
+  const thisMonth = todayJst().slice(0, 7);
+  const specialActual = {};
+  const rows = months.map((m, i) => {
+    const budget = normalizeBudget(budgets[i], ix);
+    const t = budgetTotals(budget);
+    const k = splitByKind(expenses[i].map(migrateExpense), ix);
+    for (const [key, v] of Object.entries(k.special)) (specialActual[key] ??= Array(12).fill(0))[i] += v;
+    const started = m <= thisMonth;
+    const specialPlan = Object.values(special.plan).reduce((a, arr) => a + (arr[i] ?? 0), 0);
+    const row = {
+      month: m,
+      started,
+      hasBudget: Boolean(budget),
+      budget: { daily: t.daily, fixed: t.fixed, special: specialPlan, invest: t.invest },
+      // 固定費（引き落とし）は入力しないので、始まった月は予算どおりに出ていったとみなす
+      actual: { daily: k.livingTotal, fixed: started ? t.fixed : 0, special: k.specialTotal, invest: (started ? t.invest : 0) + k.investTotal },
+      count: expenses[i].length,
+    };
+    if (income) {
+      row.budget.income = income.lines.reduce((a, l) => a + (l.plan[i] ?? 0), 0);
+      const entered = income.lines.filter((l) => l.actual[i] != null);
+      row.actual.income = entered.length ? entered.reduce((a, l) => a + l.actual[i], 0) : null;
+    }
+    return row;
+  });
+  // 臨時費: 予算か実績がある費目ごと（分類・費目の名前つき）
+  const keys = new Set([...Object.keys(special.plan), ...Object.keys(specialActual)]);
+  const items = [...keys].map((key) => {
+    const [cid, sid] = splitKey(key);
+    const c = ix.cat(cid);
+    return { key, catName: c?.name ?? "削除された分類", icon: c?.icon ?? "❓", name: ix.subName(cid, sid) || "（費目なし）", plan: special.plan[key] ?? Array(12).fill(0), actual: specialActual[key] ?? Array(12).fill(0), note: special.notes[key] ?? "" };
+  });
+  return { year, months: rows, special: items, ...(income ? { income: income.lines } : {}) };
 }
 
 class HttpError extends Error {
@@ -242,9 +453,14 @@ function shiftMonth(month, delta) {
 
 // 1か月分の集計。budget が無い月（アプリを使い始める前など）は予算 null。
 // day を渡すと、各月の1日〜day日までの費目別合計（途中の月を前月の同じ時期と比べる用）も返す
-function monthReport(month, budget, expenses, day) {
-  // spent=分類ごと、subs=費目ごと（キーは "分類id/費目名"）、pay=支払方法ごと（不明は "unknown"）
+// 生活費の集計（spent/subs/pay）は生活費の費目だけ。臨時費・投資は special/invest に分けて返す
+function monthReport(month, budget, expenses, day, ix, special) {
+  // spent=分類ごと、subs=費目ごと（キーは "分類id/費目id"）、pay=支払方法ごと（不明は "unknown"）
   const all = { spent: {}, subs: {}, pay: {} };
+  const k = splitByKind(expenses, ix);
+  const mi = Number(month.slice(5)) - 1;
+  const specialPlan = Object.fromEntries(Object.entries(special?.plan ?? {}).filter(([, arr]) => arr[mi] > 0).map(([key, arr]) => [key, arr[mi]]));
+  expenses = expenses.filter((e) => ix.kindOf(e.categoryId, e.subId) === "living");
   const toDay = day ? { spent: {}, subs: {}, pay: {} } : null;
   const addTo = (t, e) => {
     const inc = (o, k) => (o[k] = (o[k] ?? 0) + e.amount);
@@ -261,6 +477,9 @@ function monthReport(month, budget, expenses, day) {
     count: expenses.length,
     budget: budget ? Object.fromEntries(budget.categories.map((c) => [c.id, c.budget])) : null,
     ...all,
+    special: k.special,
+    specialPlan,
+    invest: k.invest,
     ...(toDay ? { spentToDay: toDay.spent, subsToDay: toDay.subs, payToDay: toDay.pay } : {}),
   };
 }

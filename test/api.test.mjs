@@ -55,7 +55,7 @@ test("不正な入力は断る", async () => {
   assert.equal((await call("POST", "/api/expenses", { token: t, body: { amount: 100, categoryId: "nope" } })).status, 400);
 });
 
-test("予算の変更はサカイさんだけ。翌月は前月の予算をコピー", async () => {
+test("予算の変更はパパだけ。翌月は前月の予算をコピー", async () => {
   const wife = await login("wife");
   const me = await login("husband");
   const { data } = await call("GET", "/api/month", { token: me, q: { m: "2027-01" } });

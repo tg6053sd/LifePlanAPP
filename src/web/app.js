@@ -233,7 +233,7 @@ function budgetHtml(d) {
     </section>
     ${d.me.admin ? `<button class="primary" id="save-budget">この月の予算を保存</button>
       <p class="muted" style="font-size:13px;margin:0">次の月を開くと、この月の予算が自動でコピーされます。</p>`
-      : `<p class="muted" style="font-size:13px;margin:0">予算の変更はサカイさんの画面からできます。</p>`}
+      : `<p class="muted" style="font-size:13px;margin:0">予算の変更はパパの画面からできます。</p>`}
     <button class="ghost" id="logout">ログアウト</button>`;
 }
 

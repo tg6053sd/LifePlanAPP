@@ -35,6 +35,7 @@ Resources:
 
   FunctionRole:
     Type: AWS::IAM::Role
+    DependsOn: LogGroup
     Properties:
       RoleName: kakeibo-app-function
       AssumeRolePolicyDocument:
@@ -51,7 +52,8 @@ Resources:
                 Resource: !GetAtt Table.Arn
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
-                Resource: !Sub ${LogGroup.Arn}
+                # GetAtt を使うとデプロイ時に logs:DescribeLogGroups が必要になるので、ARN を組み立てる
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/kakeibo-app:*
 
   Function:
     Type: AWS::Lambda::Function

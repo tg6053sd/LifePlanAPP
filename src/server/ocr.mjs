@@ -1,38 +1,32 @@
 // レシートの写真を Claude（Amazon Bedrock）に読ませて、合計金額・日付・店名・費目を返す。
 // 写真は保存しない（読み取りに使うだけ）。費用の上限を守るため、月の回数に上限を設ける。
 
-// モデルは環境変数で切り替えられる（infra/app.yaml の OCR_MODEL、カンマ区切りで候補を並べる）。
-// リージョンによって使えるモデルIDの形が違う（anthropic.〜 / global.anthropic.〜 / jp.anthropic.〜）ため、
+// モデルは環境変数 OCR_MODEL で指定できる（「リージョン/モデルID」をカンマ区切り）。
+// Claude in Amazon Bedrock はリージョンごとに提供モデルが違う（東京では Sonnet 5 が「存在しない」と返る）ため、
 // 「モデルが無い(404)・使えない(403)」ときは次の候補を試し、通ったものを覚えて使い続ける。
-const DEFAULT_MODELS = [
-  "anthropic.claude-sonnet-5",
-  "global.anthropic.claude-sonnet-5",
-  "jp.anthropic.claude-sonnet-5",
-  "anthropic.claude-sonnet-5-5",
-  "global.anthropic.claude-sonnet-5-5",
-  "jp.anthropic.claude-sonnet-5-5",
-  "anthropic.claude-haiku-4-5",
-  "global.anthropic.claude-haiku-4-5",
-  "jp.anthropic.claude-haiku-4-5",
-];
-export const OCR_MODELS = (process.env.OCR_MODEL ? process.env.OCR_MODEL.split(",") : DEFAULT_MODELS).map((m) => m.trim()).filter(Boolean);
+// 東京で使えなければ米国リージョンで読む（写真は読み取りに使うだけで保存されない）。
+const REGIONS = ["ap-northeast-1", "us-east-1", "us-west-2"];
+const MODELS = ["anthropic.claude-sonnet-5", "anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5", "anthropic.claude-haiku-4-5"];
+const DEFAULT_CANDIDATES = REGIONS.flatMap((r) => MODELS.map((m) => `${r}/${m}`));
+export const OCR_MODELS = (process.env.OCR_MODEL ? process.env.OCR_MODEL.split(",") : DEFAULT_CANDIDATES).map((m) => m.trim()).filter(Boolean);
 export const OCR_MODEL = OCR_MODELS[0];
 let workingModel = null;
 
-let client;
+const clients = {};
 let fakeClient = null;
 // テスト用: Bedrock の代わりに使う偽物
 export function setOcrClientForTest(c) {
   fakeClient = c;
+  workingModel = null;
 }
 
-async function getClient() {
+async function getClient(region) {
   if (fakeClient) return fakeClient;
-  if (!client) {
+  if (!clients[region]) {
     const { AnthropicBedrockMantle } = await import("@anthropic-ai/bedrock-sdk");
-    client = new AnthropicBedrockMantle({ awsRegion: process.env.AWS_REGION || "ap-northeast-1", timeout: 50_000, maxRetries: 1 });
+    clients[region] = new AnthropicBedrockMantle({ awsRegion: region, timeout: 50_000, maxRetries: 1 });
   }
-  return client;
+  return clients[region];
 }
 
 const SCHEMA = (categoryIds) => ({
@@ -48,21 +42,35 @@ const SCHEMA = (categoryIds) => ({
 });
 
 export async function readReceiptImage(args) {
-  const c = await getClient();
   const candidates = workingModel ? [workingModel, ...OCR_MODELS.filter((m) => m !== workingModel)] : OCR_MODELS;
   let lastErr;
-  for (const model of candidates) {
+  for (const candidate of candidates) {
+    const [region, model] = candidate.includes("/") ? candidate.split("/") : [process.env.AWS_REGION || "ap-northeast-1", candidate];
     try {
-      const result = await readWith(c, model, args);
-      workingModel = model;
-      return { ...result, model };
+      const result = await readWith(await getClient(region), model, args);
+      workingModel = candidate;
+      return { ...result, model: candidate };
     } catch (err) {
       lastErr = err;
       if (err?.status !== 404 && err?.status !== 403) throw err;
-      console.error("ocr model unavailable", model, err.status, String(err.message).slice(0, 200));
+      console.error("ocr model unavailable", candidate, err.status, String(err.message).slice(0, 600));
     }
   }
+  if (!fakeClient) await logAvailableModels();
   throw lastErr;
+}
+
+// どの候補も使えなかったとき、原因調査用に各リージョンで見えるモデルを記録する
+async function logAvailableModels() {
+  for (const region of REGIONS) {
+    try {
+      const c = await getClient(region);
+      const page = await c.models.list();
+      console.error("ocr models listed", region, JSON.stringify((page.data ?? []).map((m) => m.id)));
+    } catch (err) {
+      console.error("ocr models list failed", region, err?.status, String(err?.message).slice(0, 300));
+    }
+  }
 }
 
 async function readWith(c, model, { image, mediaType, categories, today }) {

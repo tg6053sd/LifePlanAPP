@@ -156,11 +156,11 @@ jobs:
           echo "見本レシートの結果（正解: 1399円・2026-11-28・ライフ 流山おおたかの森店・food）"
           echo "$RES" | jq -r '"status=\(.statusCode) \(.body)"'
           sleep 5
-          aws logs filter-log-events --log-group-name /aws/lambda/kakeibo-app --start-time "$START" --filter-pattern '"ocr model unavailable"' --query 'events[].message' --output text | head -20
+          aws logs filter-log-events --log-group-name /aws/lambda/kakeibo-app --start-time "$START" --filter-pattern '?"ocr model" ?"ocr models"' --query 'events[].message' --output text | head -40
           if [ "$(echo "$RES" | jq -r .statusCode)" != "200" ]; then
             echo "::warning::AIでのレシート読み取りに失敗しました。下のログを確認してください"
             sleep 5
             aws logs filter-log-events --log-group-name /aws/lambda/kakeibo-app --start-time "$START" \
-              --filter-pattern '"receipt ocr failed"' --query 'events[].message' --output text | head -20
+              --filter-pattern '"receipt ocr failed"' --query 'events[].message' --output text | head -40
           fi
           exit 0

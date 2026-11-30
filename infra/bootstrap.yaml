@@ -6,8 +6,10 @@ Description: >
 Parameters:
   GitHubRepo:
     Type: String
-    Default: tg6053sd/LifePlanAPP
-    Description: デプロイを許可する GitHub リポジトリ（オーナー/名前）
+    Default: tg6053sd@44040810/LifePlanAPP@1475077462
+    Description: >
+      デプロイを許可する GitHub リポジトリ。GitHub の OIDC の sub に合わせ「オーナー@ID/名前@ID」の形で書く
+      （Deploy の実行記録「GitHub からのログイン情報」に表示される sub の repo: の後ろ）
   AlertEmail:
     Type: String
     Default: ""

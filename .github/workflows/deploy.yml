@@ -57,6 +57,20 @@ jobs:
           role-to-assume: ${{ steps.cfg.outputs.role }}
           aws-region: ${{ env.AWS_REGION }}
 
+      - name: 公開先のリージョンを決める（土台を作ったリージョンに合わせる）
+        run: |
+          for r in ap-northeast-1 us-east-1 us-east-2 us-west-2 us-west-1; do
+            out=$(aws cloudformation describe-stacks --stack-name kakeibo-app --region "$r" 2>&1) || true
+            if ! echo "$out" | grep -q AccessDenied; then
+              echo "公開先リージョン: $r"
+              echo "AWS_REGION=$r" >> "$GITHUB_ENV"
+              echo "AWS_DEFAULT_REGION=$r" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::デプロイ用の権限が使えるリージョンが見つかりません。kakeibo-bootstrap を作ったリージョンを確認してください"
+          exit 1
+
       - name: AWS の土台を作成・更新（CloudFormation）
         run: |
           aws cloudformation deploy \

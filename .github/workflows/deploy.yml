@@ -78,6 +78,22 @@ jobs:
           if [ "$STATUS" = "ROLLBACK_COMPLETE" ] || [ "$STATUS" = "ROLLBACK_FAILED" ]; then
             aws cloudformation delete-stack --stack-name kakeibo-app
             aws cloudformation wait stack-delete-complete --stack-name kakeibo-app
+            STATUS=NONE
+          fi
+          # スタックが無いのに、前回の失敗で残ったものがあると作れないので片付ける
+          if [ "$STATUS" = "NONE" ]; then
+            if aws dynamodb describe-table --table-name kakeibo-data >/dev/null 2>&1; then
+              COUNT=$(aws dynamodb scan --table-name kakeibo-data --select COUNT --query Count --output text)
+              if [ "$COUNT" = "0" ]; then
+                echo "空のまま残っていた kakeibo-data テーブルを削除します"
+                aws dynamodb delete-table --table-name kakeibo-data >/dev/null
+                aws dynamodb wait table-not-exists --table-name kakeibo-data
+              else
+                echo "::error::kakeibo-data テーブルにデータが残っています（$COUNT 件）。自動では消しません"
+                exit 1
+              fi
+            fi
+            aws logs delete-log-group --log-group-name /aws/lambda/kakeibo-app 2>/dev/null && echo "残っていたロググループを削除しました" || true
           fi
           aws cloudformation deploy \
             --stack-name kakeibo-app \

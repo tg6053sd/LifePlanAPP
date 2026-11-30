@@ -2,8 +2,8 @@
 //
 // テーブル設計（将来の家計簿機能も同じテーブルに足していける形）
 //   PK = "MONTH#2026-12"  SK = "BUDGET"                 … その月の予算（費目と金額）
-//   PK = "MONTH#2026-12"  SK = "EXP#<日時>#<id>"          … 支出1件
-//   PK = "RULES"          SK = "SHOP#<店名など>"            … 費目の学習（この店ならこの費目）
+//   PK = "MONTH#2026-12"  SK = "EXP#<日時>#<id>"          … 支出1件（分類 categoryId・費目 subId・支払方法 payment）
+//   PK = "RULES"          SK = "SHOP#<店名など>"            … 費目の学習（この店ならこの分類・費目）
 //   PK = "USAGE"          SK = "OCR#2026-12"                … その月のAI読み取り回数（費用の上限管理）
 import { randomUUID } from "node:crypto";
 
@@ -33,12 +33,16 @@ export function memoryStore() {
       items.set(k(pk(month), sk(e)), { data: e });
       return structuredClone(e);
     },
+    // 移行用: 既存の支出を同じキーのまま書き換える
+    async putExpense(month, e) {
+      items.set(k(pk(month), sk(e)), { data: structuredClone(e) });
+    },
     async listRules() {
       return [...items.entries()].filter(([key]) => key.startsWith("RULES|")).map(([, v]) => structuredClone(v.data));
     },
-    async learnRule(key, categoryId, by) {
+    async learnRule(key, categoryId, subId, by) {
       const prev = items.get(k("RULES", `SHOP#${key}`))?.data;
-      items.set(k("RULES", `SHOP#${key}`), { data: newRule(prev, key, categoryId, by) });
+      items.set(k("RULES", `SHOP#${key}`), { data: newRule(prev, key, categoryId, subId, by) });
     },
     // 上限未満なら1増やして true、上限に達していたら false
     async countOcr(month, limit) {
@@ -104,6 +108,10 @@ function dynamoStore(table) {
       await doc.send(new d.PutCommand({ TableName: table, Item: { PK: pk(month), SK: sk(e), data: e } }));
       return e;
     },
+    async putExpense(month, e) {
+      const { doc, d } = await lib();
+      await doc.send(new d.PutCommand({ TableName: table, Item: { PK: pk(month), SK: sk(e), data: e } }));
+    },
     async listRules() {
       const { doc, d } = await lib();
       const out = [];
@@ -117,11 +125,11 @@ function dynamoStore(table) {
       } while (ExclusiveStartKey);
       return out;
     },
-    async learnRule(key, categoryId, by) {
+    async learnRule(key, categoryId, subId, by) {
       const { doc, d } = await lib();
       const Key = { PK: "RULES", SK: `SHOP#${key}` };
       const prev = (await doc.send(new d.GetCommand({ TableName: table, Key }))).Item?.data;
-      await doc.send(new d.PutCommand({ TableName: table, Item: { ...Key, data: newRule(prev, key, categoryId, by) } }));
+      await doc.send(new d.PutCommand({ TableName: table, Item: { ...Key, data: newRule(prev, key, categoryId, subId, by) } }));
     },
     async countOcr(month, limit) {
       const { doc, d } = await lib();
@@ -156,12 +164,13 @@ function dynamoStore(table) {
 const pk = (month) => `MONTH#${month}`;
 const sk = (e) => `EXP#${e.createdAt}#${e.id}`;
 
-function newExpense({ amount, categoryId, memo, date, by }) {
-  return { id: randomUUID().slice(0, 8), amount, categoryId, memo, date, by, createdAt: new Date().toISOString() };
+function newExpense({ amount, categoryId, subId, payment, memo, date, by }) {
+  return { id: randomUUID().slice(0, 8), amount, categoryId, subId, payment, memo, date, by, createdAt: new Date().toISOString() };
 }
 
 // 同じ費目が続けば回数を増やし、別の費目に直されたら新しい費目に切り替える（最後に直した結果を優先）
-function newRule(prev, key, categoryId, by) {
-  const count = prev?.categoryId === categoryId ? (prev.count ?? 1) + 1 : 1;
-  return { key, categoryId, count, by, updatedAt: new Date().toISOString() };
+function newRule(prev, key, categoryId, subId, by) {
+  const same = prev?.categoryId === categoryId && (prev?.subId ?? subId) === subId;
+  const count = same ? (prev.count ?? 1) + 1 : 1;
+  return { key, categoryId, subId, count, by, updatedAt: new Date().toISOString() };
 }

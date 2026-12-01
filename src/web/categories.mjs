@@ -4,7 +4,7 @@
 //
 // データの形
 //   支出:   { categoryId: 分類のid, subId: 費目の名前（MFの中項目そのまま）, payment: 支払方法のid, ... }
-//   予算:   BUDGET.categories の生活費の行は「分類」ごと（id = 分類のid）。固定費の行は今までどおり別の行。
+//   予算:   BUDGET.categories の生活費の行は「分類」ごと（id = 分類のid）。以前の固定費の行は normalizeBudget で生活費に合算する。
 //           v: 2 が付いていれば新しい形（付いていなければ migrateBudget で直す）
 //
 // id は以前の費目のidをそのまま使う（既存の支出・予算・学習がそのまま使える）。
@@ -80,7 +80,7 @@ const lineFor = (c, budget = 0, note = "") => ({ id: c.id, name: c.name, icon: c
  * 固定費の行はそのまま。並びは「生活費（MFの順）→ 固定費（今までの順）」。
  */
 export function migrateBudget(budget) {
-  if (!budget || budget.v === 2) return budget;
+  if (!budget || budget.v >= 2) return budget;
   const old = budget.categories ?? [];
   const living = new Map();
   for (const l of old.filter((x) => x.group !== "fixed")) {
@@ -239,21 +239,44 @@ export function treeIndex(tree) {
  * 月の予算を、今の分類・費目にそろえる（読むたびに行う。書き込みはしない）。
  * - 生活費の行: 生活費の費目がある分類ごと（名前・アイコンは設定に合わせる）。新しい分類は予算0で足す
  * - 消した分類・生活費の費目が無くなった分類の行は外す（設定に無い独自の行は残す）
- * - 固定費の行には区分（生活費 or 投資）を付ける。v:3 より前の予算では「NISA積立」を投資にする
+ * - 以前の「固定費・積立」の行は、その費目の分類の生活費の予算に足す（2026-12-01 サカイさん: 固定費という区別はいらない。
+ *   生活費か臨時費かだけで見る）。行き先の費目が臨時費・投資のもの（固定資産税・NISA積立・賃貸物件）と、投資の行は足さずに外す
  */
 export function normalizeBudget(budget, ix) {
   if (!budget) return budget;
   const lines = budget.categories ?? [];
-  const stored = new Map(lines.filter((l) => l.group !== "fixed").map((l) => [l.id, l]));
+  const stored = new Map(lines.filter((l) => l.group !== "fixed").map((l) => [l.id, { ...l }]));
+  const add = new Map(); // 分類id → { budget, names }
+  for (const l of lines.filter((l) => l.group === "fixed")) {
+    const cid = fixedTarget(l, ix);
+    if (!cid) continue;
+    const a = add.get(cid) ?? { budget: 0, names: [] };
+    a.budget += l.budget;
+    if (l.budget) a.names.push(l.name);
+    add.set(cid, a);
+  }
   const living = ix.cats.filter(ix.hasLiving).map((c) => {
     const l = stored.get(c.id);
-    return { id: c.id, name: c.name, icon: c.icon, group: "living", budget: l?.budget ?? 0, note: l?.note ?? "" };
+    const a = add.get(c.id);
+    const note = [l?.note, a?.names.length ? `${a.names.join("・")}込み` : ""].filter(Boolean).join("・").slice(0, 60);
+    return { id: c.id, name: c.name, icon: c.icon, group: "living", budget: (l?.budget ?? 0) + (a?.budget ?? 0), note };
   });
   const custom = [...stored.values()].filter((l) => !ix.cat(l.id));
-  const fixed = lines
-    .filter((l) => l.group === "fixed")
-    .map((l) => ({ ...l, kind: l.kind === "invest" || (budget.v !== 3 && !l.kind && l.id === "nisa") ? "invest" : "living" }));
-  return { ...budget, v: 3, categories: [...living, ...custom, ...fixed] };
+  return { ...budget, v: 4, categories: [...living, ...custom] };
+}
+
+// 以前の固定費の行 → 行き先の費目（初期の行）。それ以外の行は、名前が同じ費目 → 「その他」へ
+const FIXED_TO = { loan: "housing/ローン返済", mgmt: "housing/管理費・積立金", rental: "other/事業投資", proptax: "tax/固定資産税", insurance: "insure/生命保険", nisa: "other/積立NISA・投信" };
+function fixedTarget(l, ix) {
+  if (l.kind === "invest" || l.id === "nisa") return null;
+  let [cid, sid] = (FIXED_TO[l.id] ?? "").split("/");
+  if (!cid) {
+    const c = ix.cats.find((c) => c.subs.some((x) => x.name === l.name));
+    [cid, sid] = c ? [c.id, c.subs.find((x) => x.name === l.name).id] : ["other", null];
+  }
+  if (sid && ix.sub(cid, sid) && ix.kindOf(cid, sid) !== "living") return null; // 臨時費・投資の費目は生活費の予算に入れない
+  const c = ix.activeCat(cid);
+  return c && ix.hasLiving(c) ? cid : null;
 }
 
 /**
@@ -274,13 +297,7 @@ export function splitByKind(expenses, ix) {
   return out;
 }
 
-/** 予算の合計: 生活費（日々の分）・固定費（生活費の分）・投資（固定費のうち投資の分） */
-export function budgetTotals(budget) {
-  const t = { daily: 0, fixed: 0, invest: 0 };
-  for (const l of budget?.categories ?? []) {
-    if (l.group !== "fixed") t.daily += l.budget;
-    else if (l.kind === "invest") t.invest += l.budget;
-    else t.fixed += l.budget;
-  }
-  return t;
+/** 生活費の予算の合計（normalizeBudget のあとの予算。固定費の行はもう無い） */
+export function budgetTotal(budget) {
+  return (budget?.categories ?? []).filter((l) => l.group !== "fixed").reduce((a, l) => a + l.budget, 0);
 }

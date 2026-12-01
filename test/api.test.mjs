@@ -30,12 +30,13 @@ test("合言葉が違うとログインできない", async () => {
   assert.equal((await call("GET", "/api/month", { token: "bad.token" })).status, 401);
 });
 
-test("12月の予算は初期値（生活費49.7万・固定費40.3万）で始まる", async () => {
+test("12月の予算は初期値（生活費68.7万。ローン・管理費・保険も生活費。固定費は無い）で始まる", async () => {
   const t = await login("wife");
   const { data } = await call("GET", "/api/month", { token: t, q: { m: "2026-12" } });
   const sum = (g) => data.budget.categories.filter((c) => c.group === g).reduce((a, c) => a + c.budget, 0);
-  assert.equal(sum("living"), 497000);
-  assert.equal(sum("fixed"), 403000);
+  assert.equal(sum("living"), 687000);
+  assert.equal(sum("fixed"), 0);
+  assert.equal(data.budget.categories.find((c) => c.id === "housing").budget, 189000);
 });
 
 test("支出の追加・一覧・削除", async () => {
@@ -74,10 +75,7 @@ test("予算はマネーフォワードの分類（大項目）ごと。生活�
   assert.deepEqual(living.map((c) => c.name).slice(0, 4), ["食費", "日用品", "趣味・娯楽", "交際費"]);
   assert.equal(living.length, 17);
   assert.equal(living.find((c) => c.id === "cash").budget, 30000); // おこづかい → 現金・カード > おこずかい
-  assert.equal(data.budget.v, 3);
-  // 固定費には区分が付く（NISA積立は投資）
-  assert.equal(data.budget.categories.find((c) => c.id === "nisa").kind, "invest");
-  assert.equal(data.budget.categories.find((c) => c.id === "loan").kind, "living");
+  assert.equal(data.budget.v, 4);
 });
 
 test("不正な入力は断る", async () => {
@@ -275,7 +273,10 @@ test("以前の形（費目1階層）の月を開くと、予算・支出・学�
   const e1 = await store.addExpense("2026-10", { amount: 500, categoryId: "food", memo: "セブン-イレブン", date: "2026-10-02", by: "wife" });
   const e2 = await store.addExpense("2026-10", { amount: 3000, categoryId: "allowance", memo: "", date: "2026-10-03", by: "wife" });
   const m = await call("GET", "/api/month", { token: t, q: { m: "2026-10" } });
-  assert.equal(m.data.budget.v, 3);
+  assert.equal(m.data.budget.v, 4);
+  // 以前の固定費（ローン返済）は住宅の生活費の予算に入る
+  assert.equal(m.data.budget.categories.find((c) => c.id === "housing").budget, 147000);
+  assert.ok(!m.data.budget.categories.some((c) => c.group === "fixed"));
   const got = Object.fromEntries(m.data.expenses.map((e) => [e.id, e]));
   assert.equal(got[e1.id].subId, "その他食費");
   assert.equal(got[e2.id].categoryId, "cash");
@@ -330,15 +331,15 @@ test("臨時費の年間予算（月別）と年間の累計。収入はパパ�
   assert.equal(saved.status, 200);
   assert.ok(saved.data.lines.at(-1).id.startsWith("i-"));
 
-  // 年間: 8月は帰省40000（予定80000）、生活費3500、投資は固定費のNISA + 入力した50000
+  // 年間: 8月は帰省40000（予定80000）、生活費3500、投資は入力した50000だけ（投資の予算は無い）
   const y = await call("GET", "/api/year", { token: me, q: { y: "2029" } });
   assert.equal(y.status, 200);
   const aug = y.data.months[7];
   assert.equal(aug.budget.special, 80000);
   assert.equal(aug.actual.special, 40000);
   assert.equal(aug.actual.daily, 3500);
-  assert.equal(aug.budget.invest, 100000);
-  assert.equal(aug.actual.invest, aug.started ? 150000 : 50000);
+  assert.equal(aug.budget.invest, 0);
+  assert.equal(aug.actual.invest, 50000);
   assert.equal(y.data.months[0].budget.income, 510000);
   assert.equal(y.data.months[0].actual.income, 510000);
   assert.equal(y.data.months[1].actual.income, null); // 未入力
@@ -417,18 +418,37 @@ test("分類・費目の追加・名前の変更・区分の変更・削除（�
   assert.equal((await call("PUT", "/api/tree", { token: me, body: { tree: { cats: restore } } })).status, 200);
 });
 
-test("固定費は追加・削除・区分の変更ができる（投資の行は投資として数える）", async () => {
+test("以前の固定費の行は生活費の予算に合算（臨時費・投資の行は外す）。予算を保存すると固定費の行は残らない", async () => {
   const me = await login("husband");
-  const { data } = await call("GET", "/api/month", { token: me, q: { m: "2029-10" } });
-  const categories = data.budget.categories.filter((c) => c.id !== "proptax");
-  categories.push({ id: "ideco", name: "iDeCo", icon: "📈", group: "fixed", kind: "invest", budget: 23000, note: "" });
-  assert.equal((await call("PUT", "/api/budget", { token: me, body: { month: "2029-10", categories } })).status, 200);
-  const y = await call("GET", "/api/year", { token: me, q: { y: "2029" } });
-  assert.equal(y.data.months[9].budget.invest, 123000);
+  const store = (await import("../src/server/index.mjs")).storeForTest;
+  const { DEFAULT_CATEGORIES } = await import("../src/server/defaults.mjs");
+  const living = DEFAULT_CATEGORIES.map((c) => ({ ...c, budget: c.id === "housing" || c.id === "insure" ? 0 : c.budget }));
+  const fixed = [
+    { id: "loan", name: "ローン返済", icon: "🏠", group: "fixed", kind: "living", budget: 147000, note: "" },
+    { id: "mgmt", name: "管理費・積立金", icon: "🏢", group: "fixed", kind: "living", budget: 42000, note: "" },
+    { id: "rental", name: "賃貸物件のローン・管理費", icon: "🔑", group: "fixed", kind: "living", budget: 85000, note: "" },
+    { id: "proptax", name: "固定資産税", icon: "🧾", group: "fixed", kind: "living", budget: 28000, note: "" },
+    { id: "insurance", name: "生命保険", icon: "🛡️", group: "fixed", kind: "living", budget: 1000, note: "" },
+    { id: "nisa", name: "NISA積立", icon: "📈", group: "fixed", kind: "invest", budget: 100000, note: "" },
+    { id: "fx1", name: "ジム", icon: "📌", group: "fixed", kind: "living", budget: 8000, note: "" },
+  ];
+  await store.putBudget("2029-10", { v: 2, categories: [...living, ...fixed] });
   const m = await call("GET", "/api/month", { token: me, q: { m: "2029-10" } });
-  assert.ok(!m.data.budget.categories.some((c) => c.id === "proptax"));
-  assert.equal(m.data.budget.categories.find((c) => c.id === "ideco").kind, "invest");
+  const by = Object.fromEntries(m.data.budget.categories.map((c) => [c.id, c]));
+  assert.equal(by.housing.budget, 189000);
+  assert.match(by.housing.note, /ローン返済・管理費・積立金込み/);
+  assert.equal(by.insure.budget, 1000);
+  assert.equal(by.other.budget, 8000); // 費目に無い名前の行は「その他」へ
+  assert.ok(!m.data.budget.categories.some((c) => c.group === "fixed"));
+  assert.equal(m.data.budget.categories.reduce((a, c) => a + c.budget, 0), 497000 + 147000 + 42000 + 1000 + 8000);
+  // 保存すると固定費の行は無くなる（送られても生活費の行として扱う）
+  assert.equal((await call("PUT", "/api/budget", { token: me, body: { month: "2029-10", categories: m.data.budget.categories } })).status, 200);
+  assert.ok(!(await store.getBudget("2029-10")).categories.some((c) => c.group === "fixed"));
+  const y = await call("GET", "/api/year", { token: me, q: { y: "2029" } });
+  assert.equal(y.data.months[9].budget.invest, 0);
+  assert.equal(y.data.months[9].budget.daily, 695000);
 });
+
 
 test("Excelの予実で実績の無い費目は入力の一覧に出さない（過去の支出の名前は残る・足し直せる）", async () => {
   const { defaultTree, pruneTree, treeIndex } = await import("../src/web/categories.mjs");
@@ -478,10 +498,10 @@ test("取り込み: 下見は何も書かず、費目の対応・入れない明
   const r = await call("POST", "/api/import", { token: t, body: { step: "check", records: mfRows() } });
   assert.equal(r.status, 200);
   const mar = r.data.months.find((m) => m.month === "2025-03");
-  assert.equal(mar.count, 3); // 電気代・食料品・家具家電（ローン返済は固定費なので入れない）
-  assert.equal(mar.amount, 63000);
+  assert.equal(mar.count, 4); // 電気代・食料品・家具家電・ローン返済（固定費という区別は無い）
+  assert.equal(mar.amount, 153000);
   assert.equal(mar.special, 50000);
-  assert.equal(r.data.skipped["固定費"].count, 1);
+  assert.equal(r.data.skipped["固定費"], undefined);
   assert.equal(r.data.skipped["振替・計算対象外"].count, 1);
   assert.deepEqual(r.data.unknown.map((u) => u.major), ["謎の分類"]);
   assert.ok(r.data.subs.find((s) => s.sub === "カフェ").hidden); // 一覧から外した費目にも入る
@@ -498,13 +518,13 @@ test("取り込み: 2回取り込んでも二重にならず、取り消しは�
   await call("POST", "/api/expenses", { token: t, body: { amount: 777, categoryId: "food", date: "2025-03-15" } });
   const body = { step: "apply", months: ["2025-03"], records: mfRows(), income: true };
   const a = await call("POST", "/api/import", { token: t, body });
-  assert.equal(a.data.months[0].added, 3);
+  assert.equal(a.data.months[0].added, 4);
   assert.equal(a.data.income.filter((x) => x.set).length, 1);
   const b = await call("POST", "/api/import", { token: t, body });
   assert.equal(b.data.months[0].added, 0);
-  assert.equal(b.data.months[0].skipped, 3);
+  assert.equal(b.data.months[0].skipped, 4);
   let m = await call("GET", "/api/month", { token: t, q: { m: "2025-03" } });
-  assert.equal(m.data.expenses.length, 4);
+  assert.equal(m.data.expenses.length, 5);
   const shop = m.data.expenses.find((e) => e.memo.startsWith("スーパー"));
   assert.equal(shop.payment, "cash");
   assert.equal(shop.subId, "食料品");
@@ -518,11 +538,11 @@ test("取り込み: 2回取り込んでも二重にならず、取り消しは�
   // 下見: 取り込み済み・アプリで入力済みの件数
   const c = await call("POST", "/api/import", { token: t, body: { step: "check", records: mfRows() } });
   const mar = c.data.months.find((x) => x.month === "2025-03");
-  assert.equal(mar.already, 3);
+  assert.equal(mar.already, 4);
   assert.equal(mar.appCount, 1);
   // 取り消し
   const u = await call("POST", "/api/import", { token: t, body: { step: "undo", months: ["2025-03"] } });
-  assert.equal(u.data.months[0].deleted, 3);
+  assert.equal(u.data.months[0].deleted, 4);
   assert.equal(u.data.incomeCleared, 1);
   m = await call("GET", "/api/month", { token: t, q: { m: "2025-03" } });
   assert.deepEqual(m.data.expenses.map((e) => e.amount), [777]);

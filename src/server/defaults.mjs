@@ -1,6 +1,6 @@
 // 予算の初期値（家計簿Excel分析の「12月予算案」より、単位: 円）
 // 生活費（group: "living"）は分類（マネーフォワードの大項目）ごと。日々の支出として入力する。
-// 固定費（group: "fixed"）は引き落としなど決まった支出。入力は不要。
+// 固定費という区別は無い（2026-12-01）。ローン・管理費・保険も生活費として、その分類の予算に入れる。
 import { CATEGORY_TREE } from "../web/categories.mjs";
 
 const LIVING = {
@@ -14,6 +14,8 @@ const LIVING = {
   car: [10000, "高速・ガソリン・駐車場"],
   education: [25000, "子ども関係は削らない"],
   special: [20000, "家具・家電は買わない月に"],
+  housing: [189000, "住宅ローン10.4万・車のローン4.3万・管理費4.2万"],
+  insure: [1000, "生命保険"],
   cash: [30000, "おこずかい"],
   utility: [25000, "冬なので少し多め"],
   phone: [12000, "サブスクを整理"],
@@ -21,12 +23,6 @@ const LIVING = {
 
 export const DEFAULT_CATEGORIES = [
   ...CATEGORY_TREE.map((c) => ({ id: c.id, name: c.name, icon: c.icon, group: "living", budget: LIVING[c.id]?.[0] ?? 0, note: LIVING[c.id]?.[1] ?? "" })),
-  { id: "loan", name: "ローン返済", icon: "🏠", group: "fixed", kind: "living", budget: 147000, note: "住宅10.4万・車4.3万" },
-  { id: "mgmt", name: "管理費・積立金", icon: "🏢", group: "fixed", kind: "living", budget: 42000, note: "" },
-  { id: "rental", name: "賃貸物件のローン・管理費", icon: "🔑", group: "fixed", kind: "living", budget: 85000, note: "家賃収入とほぼ相殺" },
-  { id: "proptax", name: "固定資産税", icon: "🧾", group: "fixed", kind: "living", budget: 28000, note: "" },
-  { id: "insurance", name: "生命保険", icon: "🛡️", group: "fixed", kind: "living", budget: 1000, note: "" },
-  { id: "nisa", name: "NISA積立", icon: "📈", group: "fixed", kind: "invest", budget: 100000, note: "" },
 ];
 
 export const MEMBERS = {

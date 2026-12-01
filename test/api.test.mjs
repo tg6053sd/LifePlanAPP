@@ -541,3 +541,17 @@ test("取り込み: 収入の実績がもう入っている欄は変えない", 
   const inc = await call("GET", "/api/income", { token: t, q: { y: "2024" } });
   assert.equal(inc.data.lines.find((l) => l.id === "salary").actual[2], 555);
 });
+
+test("区分の更新: 車両・その他特別な支出は臨時費（保存済みの一覧にも1回だけ。戻したら変えない）", async () => {
+  const { defaultTree, upgradeKinds } = await import("../src/web/categories.mjs");
+  const kind = (t, c, s) => t.cats.find((x) => x.id === c).subs.find((x) => x.id === s).kind;
+  const d = defaultTree();
+  assert.equal(kind(d, "car", "車両"), "special");
+  assert.equal(kind(d, "special", "その他特別な支出"), "special");
+  // 以前に保存した一覧（kindsV なし）
+  const old = { ...d, kindsV: undefined, cats: d.cats.map((c) => ({ ...c, subs: c.subs.map((x) => ({ ...x, kind: x.id === "車両" ? "living" : x.kind })) })) };
+  assert.equal(kind(upgradeKinds(old), "car", "車両"), "special");
+  // 更新後に生活費へ戻した一覧はそのまま
+  const back = { ...old, kindsV: 1 };
+  assert.equal(kind(upgradeKinds(back), "car", "車両"), "living");
+});

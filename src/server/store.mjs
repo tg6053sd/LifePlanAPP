@@ -3,6 +3,8 @@
 // テーブル設計（将来の家計簿機能も同じテーブルに足していける形）
 //   PK = "MONTH#2026-12"  SK = "BUDGET"                 … その月の予算（費目と金額）
 //   PK = "MONTH#2026-12"  SK = "EXP#<日時>#<id>"          … 支出1件（分類 categoryId・費目 subId・支払方法 payment）
+//   PK = "MONTH#2026-12"  SK = "ADV#<日時>#<id>"          … 立替1件（費目つき。収入にも支出にも入れない。dir=out 立て替えた / back 返ってきた）
+//   PK = "MONTH#2026-12"  SK = "INC#<日時>#<id>"          … 収入1件（収入の行 lineId。パパだけ。YEAR#/INCOME の実績にも足す）
 //   PK = "RULES"          SK = "SHOP#<店名など>"            … 費目の学習（この店ならこの分類・費目）
 //   PK = "USAGE"          SK = "OCR#2026-12"                … その月のAI読み取り回数（費用の上限管理）
 //   PK = "SETTINGS"       SK = "TREE"                       … 分類・費目と費目の区分（設定画面で変える）
@@ -67,6 +69,17 @@ export function memoryStore() {
       if (n >= limit) return false;
       items.set(key, { data: { count: n + 1 } });
       return true;
+    },
+    // 立替・収入など、支出以外の記録（prefix = "ADV#" / "INC#"。"EXP#" なら支出）
+    async listRecords(month, prefix) {
+      const p = `${pk(month)}|${prefix}`;
+      return [...items.entries()].filter(([key]) => key.startsWith(p)).map(([, v]) => structuredClone(v.data));
+    },
+    async putRecord(month, prefix, e) {
+      items.set(k(pk(month), rk(prefix, e)), { data: structuredClone(e) });
+    },
+    async deleteRecord(month, prefix, e) {
+      items.delete(k(pk(month), rk(prefix, e)));
     },
     async deleteExpense(month, id) {
       for (const key of items.keys()) {
@@ -195,6 +208,27 @@ function dynamoStore(table) {
         throw e;
       }
     },
+    async listRecords(month, prefix) {
+      const { doc, d } = await lib();
+      const out = [];
+      let ExclusiveStartKey;
+      do {
+        const r = await doc.send(
+          new d.QueryCommand({ TableName: table, KeyConditionExpression: "PK = :pk AND begins_with(SK, :sk)", ExpressionAttributeValues: { ":pk": pk(month), ":sk": prefix }, ExclusiveStartKey })
+        );
+        out.push(...r.Items.map((i) => i.data));
+        ExclusiveStartKey = r.LastEvaluatedKey;
+      } while (ExclusiveStartKey);
+      return out;
+    },
+    async putRecord(month, prefix, e) {
+      const { doc, d } = await lib();
+      await doc.send(new d.PutCommand({ TableName: table, Item: { PK: pk(month), SK: rk(prefix, e), data: e } }));
+    },
+    async deleteRecord(month, prefix, e) {
+      const { doc, d } = await lib();
+      await doc.send(new d.DeleteCommand({ TableName: table, Key: { PK: pk(month), SK: rk(prefix, e) } }));
+    },
     async deleteExpense(month, id) {
       const { doc, d } = await lib();
       const list = await this.listExpenses(month);
@@ -208,9 +242,14 @@ function dynamoStore(table) {
 
 const pk = (month) => `MONTH#${month}`;
 const sk = (e) => `EXP#${e.createdAt}#${e.id}`;
+const rk = (prefix, e) => `${prefix}${e.createdAt}#${e.id}`;
+
+export function newId() {
+  return randomUUID().slice(0, 8);
+}
 
 function newExpense({ amount, categoryId, subId, payment, memo, date, by }) {
-  return { id: randomUUID().slice(0, 8), amount, categoryId, subId, payment, memo, date, by, createdAt: new Date().toISOString() };
+  return { id: newId(), amount, categoryId, subId, payment, memo, date, by, createdAt: new Date().toISOString() };
 }
 
 // 同じ費目が続けば回数を増やし、別の費目に直されたら新しい費目に切り替える（最後に直した結果を優先）

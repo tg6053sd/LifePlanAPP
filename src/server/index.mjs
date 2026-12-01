@@ -1,7 +1,7 @@
 // Lambda 関数URL 1つで、画面（PWA）と API の両方を返す。
 // API Gateway・S3・CloudFront を使わないので、AWS の「常時無料枠」だけで動く構成。
 import { readFileSync, readdirSync } from "node:fs";
-import { createStore } from "./store.mjs";
+import { createStore, newId } from "./store.mjs";
 import { randomUUID } from "node:crypto";
 import { DEFAULT_CATEGORIES, DEFAULT_INCOME, MEMBERS } from "./defaults.mjs";
 import { checkPasscode, issueToken, verifyToken } from "./auth.mjs";
@@ -81,8 +81,17 @@ async function route(event) {
     const month = monthParam(q.m);
     const [raw, tree] = await Promise.all([budgetFor(month), loadTree()]); // 古い形の月なら、ここで予算と支出を新しい形に直す
     const ix = treeIndex(tree);
-    const [expenses, rules, special] = await Promise.all([store.listExpenses(month), store.listRules(), specialFor(month.slice(0, 4))]);
+    const [expenses, rules, special, advances, incomes, income] = await Promise.all([
+      store.listExpenses(month),
+      store.listRules(),
+      specialFor(month.slice(0, 4)),
+      store.listRecords(month, PREFIX.advance),
+      me.admin ? store.listRecords(month, PREFIX.income) : null, // 収入はママには返さない
+      me.admin ? incomeFor(month.slice(0, 4)) : null,
+    ]);
     return json(200, {
+      advances,
+      ...(me.admin ? { incomes, incomeLines: income.lines.map(({ id, name, icon }) => ({ id, name, icon })) } : {}),
       month,
       me,
       members: Object.values(MEMBERS),
@@ -185,27 +194,46 @@ async function route(event) {
     return json(200, await runImport(body, me));
   }
 
+  // 記録の追加。type: expense（支出・既定）/ advance（立替）/ income（収入・パパだけ）
   if (method === "POST" && path === "/api/expenses") {
-    const amount = Math.round(Number(body.amount));
-    if (!Number.isFinite(amount) || amount === 0 || Math.abs(amount) > 10_000_000) throw new HttpError(400, "金額を入れてください");
-    const date = /^\d{4}-\d{2}-\d{2}$/.test(body.date ?? "") ? body.date : todayJst();
-    const month = date.slice(0, 7);
-    await budgetFor(month); // その月の予算を作っておく（前の月からコピー）
-    const ix = treeIndex(await loadTree());
-    const categoryId = body.categoryId;
-    if (!ix.activeCat(categoryId)) throw new HttpError(400, "分類を選んでください");
-    // 費目（中項目）は分類に属するものだけ。送られてこなければ分類のいつもの費目にする
-    let subId = body.subId ?? null;
-    if (subId != null && !ix.isSub(categoryId, subId)) throw new HttpError(400, "費目を選び直してください");
-    subId ??= ix.defaultSub(categoryId);
-    if (body.payment != null && !isPayment(body.payment)) throw new HttpError(400, "支払方法を選び直してください");
-    const payment = body.payment ?? null;
-    const memo = String(body.memo ?? "").slice(0, 100);
-    const exp = await store.addExpense(month, { amount, categoryId, subId, payment, memo, date, by: me.id });
-    // 費目の学習: メモ（店名）とレシートで読んだ店名を、選んだ分類・費目と結びつけて覚える
-    const keys = new Set([shopKey(memo), shopKey(body.shop)].filter((k) => k.length >= 2));
-    for (const key of keys) await store.learnRule(key, categoryId, subId, me.id);
-    return json(201, { month, expense: exp });
+    const type = entryType(body.type);
+    const entry = await validateEntry(type, body, me);
+    const month = entry.date.slice(0, 7);
+    let saved;
+    if (type === "expense") {
+      await budgetFor(month); // その月の予算を作っておく（前の月からコピー）
+      saved = await store.addExpense(month, { ...entry, by: me.id });
+    } else {
+      saved = { id: newId(), type, ...entry, by: me.id, createdAt: new Date().toISOString() };
+      await store.putRecord(month, PREFIX[type], saved);
+      if (type === "income") await bumpIncome(saved.date, saved.lineId, saved.amount, me);
+    }
+    await learn(type, entry, body.shop, me);
+    return json(201, { month, type, expense: saved });
+  }
+
+  // 記録を直す（支出⇔立替⇔収入の切り替え・別の月への移動もできる）。?m=今の月&t=今の種類
+  const put = path.match(/^\/api\/expenses\/([\w-]+)$/);
+  if (method === "PUT" && put) {
+    const fromMonth = monthParam(q.m);
+    const fromType = entryType(q.t);
+    const type = entryType(body.type ?? fromType);
+    if ((fromType === "income" || type === "income") && !me.admin) throw new HttpError(403, "収入はパパだけが扱えます");
+    const old = (await store.listRecords(fromMonth, PREFIX[fromType])).find((x) => x.id === put[1]);
+    if (!old) throw new HttpError(404, "見つかりません。画面を開き直してください");
+    const entry = await validateEntry(type, body, me);
+    const month = entry.date.slice(0, 7);
+    // 取り込んだ明細は、取り込み直したときに二重にならないよう、同じ月の中でだけ動かせる
+    if (old.src === "mf" && month !== fromMonth) throw new HttpError(400, "取り込んだ明細は、同じ月の中でだけ日付を変えられます");
+    const { amount, categoryId, subId, payment, memo, date, dir, lineId, type: _t, ...keep } = old; // id・createdAt・by・src などは残す
+    const saved = { ...keep, ...(type === "expense" ? {} : { type }), ...entry, updatedAt: new Date().toISOString(), updatedBy: me.id };
+    if (type === "expense") await budgetFor(month);
+    await store.deleteRecord(fromMonth, PREFIX[fromType], old);
+    await store.putRecord(month, PREFIX[type], saved);
+    if (fromType === "income") await bumpIncome(old.date, old.lineId, -old.amount, me);
+    if (type === "income") await bumpIncome(saved.date, saved.lineId, saved.amount, me);
+    if (categoryId !== entry.categoryId || subId !== entry.subId) await learn(type, entry, null, me); // 費目を直したらお店の費目も覚え直す
+    return json(200, { month, type, expense: saved });
   }
 
   if (method === "POST" && path === "/api/receipt") {
@@ -237,8 +265,18 @@ async function route(event) {
 
   const del = path.match(/^\/api\/expenses\/([\w-]+)$/);
   if (method === "DELETE" && del) {
-    const ok = await store.deleteExpense(monthParam(q.m), del[1]);
-    return ok ? json(200, { ok }) : json(404, { error: "見つかりません" });
+    const type = entryType(q.t);
+    const month = monthParam(q.m);
+    if (type === "expense") {
+      const ok = await store.deleteExpense(month, del[1]);
+      return ok ? json(200, { ok }) : json(404, { error: "見つかりません" });
+    }
+    if (type === "income" && !me.admin) throw new HttpError(403, "収入はパパだけが扱えます");
+    const old = (await store.listRecords(month, PREFIX[type])).find((x) => x.id === del[1]);
+    if (!old) return json(404, { error: "見つかりません" });
+    await store.deleteRecord(month, PREFIX[type], old);
+    if (type === "income") await bumpIncome(old.date, old.lineId, -old.amount, me);
+    return json(200, { ok: true });
   }
 
   if (method === "PUT" && path === "/api/budget") {
@@ -276,6 +314,63 @@ async function budgetFor(month) {
   const created = { v: 2, categories: prev?.categories ?? DEFAULT_CATEGORIES, updatedAt: new Date().toISOString(), copiedFrom: prev ? prevMonth(month) : "default" };
   await store.putBudget(month, created);
   return created;
+}
+
+// ---------------- 支出・立替・収入の記録 ----------------
+// 支出は SK=EXP#、立替は ADV#、収入は INC#（同じ月の PK に入れる。集計は支出だけを読むので、立替・収入は混ざらない）
+const PREFIX = { expense: "EXP#", advance: "ADV#", income: "INC#" };
+const entryType = (t) => (t == null || t === "" ? "expense" : PREFIX[t] ? t : badRequest("記録の種類が正しくありません"));
+function badRequest(msg) {
+  throw new HttpError(400, msg);
+}
+
+// 送られてきた1件を検査して、保存する項目だけにする
+async function validateEntry(type, body, me) {
+  const amount = Math.round(Number(body.amount));
+  // 支出はマイナス（返品・返金）も入れられる。立替・収入はプラスだけ
+  const okAmount = Number.isFinite(amount) && amount !== 0 && Math.abs(amount) <= 10_000_000 && (type === "expense" || amount > 0);
+  if (!okAmount) throw new HttpError(400, "金額を入れてください");
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(body.date ?? "") ? body.date : todayJst();
+  const memo = String(body.memo ?? "").slice(0, 100);
+  if (type === "income") {
+    if (!me.admin) throw new HttpError(403, "収入はパパだけが入れられます");
+    const lines = (await incomeFor(date.slice(0, 4))).lines;
+    if (!lines.some((l) => l.id === body.lineId)) throw new HttpError(400, "収入の種類を選んでください");
+    return { amount, lineId: body.lineId, memo, date };
+  }
+  const ix = treeIndex(await loadTree());
+  const categoryId = body.categoryId;
+  if (!ix.activeCat(categoryId)) throw new HttpError(400, "分類を選んでください");
+  // 費目（中項目）は分類に属するものだけ。送られてこなければ分類のいつもの費目にする
+  let subId = body.subId ?? null;
+  if (subId != null && !ix.isSub(categoryId, subId)) throw new HttpError(400, "費目を選び直してください");
+  subId ??= ix.defaultSub(categoryId);
+  if (body.payment != null && !isPayment(body.payment)) throw new HttpError(400, "支払方法を選び直してください");
+  const payment = body.payment ?? null;
+  if (type === "advance") {
+    const dir = body.dir === "back" ? "back" : "out"; // out=立て替えた、back=返ってきた
+    return { amount, dir, categoryId, subId, payment, memo, date };
+  }
+  return { amount, categoryId, subId, payment, memo, date };
+}
+
+// 費目の学習: メモ（店名）とレシートで読んだ店名を、選んだ分類・費目と結びつけて覚える（収入はしない）
+async function learn(type, entry, shop, me) {
+  if (type === "income") return;
+  const keys = new Set([shopKey(entry.memo), shopKey(shop)].filter((k) => k.length >= 2));
+  for (const key of keys) await store.learnRule(key, entry.categoryId, entry.subId, me.id);
+}
+
+// 収入を1件入れた・直した・消したときに、その月の収入の実績（年間の表）に足し引きする。0以下になったら未入力に戻す
+async function bumpIncome(date, lineId, delta, me) {
+  const y = date.slice(0, 4);
+  const mi = Number(date.slice(5, 7)) - 1;
+  const doc = (await store.getDoc(`YEAR#${y}`, "INCOME")) ?? { lines: (await incomeFor(y)).lines };
+  const l = doc.lines.find((x) => x.id === lineId);
+  if (!l) return; // 行を消したあと
+  const v = (l.actual[mi] ?? 0) + delta;
+  l.actual[mi] = v > 0 ? v : null;
+  await store.putDoc(`YEAR#${y}`, "INCOME", { ...doc, updatedAt: new Date().toISOString(), updatedBy: me.id });
 }
 
 function validateCategories(list) {
@@ -453,7 +548,10 @@ async function runImport(body, me) {
     for (const m of monthsWanted) {
       const mine = (await store.listExpenses(m)).filter((e) => e.src === "mf");
       await store.deleteExpenses(m, mine);
-      out.push({ month: m, deleted: mine.length });
+      // 取り込んだあとに立替へ直した明細も消す
+      const adv = (await store.listRecords(m, PREFIX.advance)).filter((e) => e.src === "mf");
+      for (const e of adv) await store.deleteRecord(m, PREFIX.advance, e);
+      out.push({ month: m, deleted: mine.length + adv.length });
     }
     const incomeCleared = await undoIncome(monthsWanted, me);
     return { step, months: out, incomeCleared };
@@ -470,7 +568,8 @@ async function runImport(body, me) {
     const out = [];
     for (const m of months) {
       const items = byMonth.get(m) ?? [];
-      const have = new Set((await store.listExpenses(m)).map((e) => e.id));
+      // 立替に直した明細（ADV#）も取り込み済みとして数える
+      const have = new Set([...(await store.listExpenses(m)), ...(await store.listRecords(m, PREFIX.advance))].map((e) => e.id));
       const fresh = items.filter((e) => !have.has(e.id));
       await store.putExpenses(m, fresh);
       out.push({ month: m, added: fresh.length, skipped: items.length - fresh.length });
@@ -484,7 +583,7 @@ async function runImport(body, me) {
   for (const m of months) {
     const items = byMonth.get(m) ?? [];
     const existing = await store.listExpenses(m);
-    const have = new Set(existing.map((e) => e.id));
+    const have = new Set([...existing, ...(await store.listRecords(m, PREFIX.advance))].map((e) => e.id));
     const app = existing.filter((e) => e.src !== "mf");
     const k = splitByKind(items, ix);
     rows.push({

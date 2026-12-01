@@ -191,7 +191,17 @@ function render() {
   $('[data-act="next"]').addEventListener("click", () => shiftMonth(1));
   $('[data-act="add"]')?.addEventListener("click", () => openAdd());
   app.querySelectorAll("[data-cat]").forEach((b) => b.addEventListener("click", () => openAdd(b.dataset.cat, b.dataset.sub)));
-  app.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", () => removeExpense(b.dataset.del)));
+  app.querySelectorAll("[data-del]").forEach((b) =>
+    b.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      removeEntry(...b.dataset.del.split(":"));
+    })
+  );
+  app.querySelectorAll("[data-edit]").forEach((el) => {
+    const open = () => openEdit(...el.dataset.edit.split(":"));
+    el.addEventListener("click", open);
+    el.addEventListener("keydown", (ev) => (ev.key === "Enter" || ev.key === " ") && (ev.preventDefault(), open()));
+  });
   app.querySelectorAll("[data-ymonth]").forEach((b) =>
     b.addEventListener("click", () => {
       state.month = b.dataset.ymonth;
@@ -281,34 +291,63 @@ function catHtml(c) {
     </button>`;
 }
 
+// 履歴: 支出・立替・収入（収入はパパだけに届く）を日ごとに。行をタップすると直せる
 function listHtml(d) {
-  if (!d.expenses.length) return `<section class="card"><p class="empty">まだ入力がありません。<br>右下のボタンから入れてみましょう。</p></section>`;
+  const advances = d.advances ?? [];
+  const incomes = d.incomes ?? [];
+  const all = [...d.expenses.map((e) => ({ ...e, type: "expense" })), ...advances.map((e) => ({ ...e, type: "advance" })), ...incomes.map((e) => ({ ...e, type: "income" }))];
+  if (!all.length) return `<section class="card"><p class="empty">まだ入力がありません。<br>右下のボタンから入れてみましょう。</p></section>`;
   const cats = Object.fromEntries(d.budget.categories.map((c) => [c.id, c]));
   const names = Object.fromEntries(d.members.map((m) => [m.id, m.name]));
+  const lines = Object.fromEntries((d.incomeLines ?? []).map((l) => [l.id, l]));
   const byDay = {};
-  for (const e of [...d.expenses].sort((a, b) => (a.date === b.date ? (a.createdAt < b.createdAt ? 1 : -1) : a.date < b.date ? 1 : -1))) (byDay[e.date] ??= []).push(e);
-  const total = d.expenses.reduce((a, e) => a + e.amount, 0);
+  for (const e of all.sort((a, b) => (a.date === b.date ? (a.createdAt < b.createdAt ? 1 : -1) : a.date < b.date ? 1 : -1))) (byDay[e.date] ??= []).push(e);
+  const sum = (arr) => arr.reduce((a, e) => a + e.amount, 0);
+  const advOut = sum(advances.filter((e) => e.dir !== "back"));
+  const advBack = sum(advances.filter((e) => e.dir === "back"));
+  const row = (e) => {
+    const pay = paymentOf(e.payment);
+    const who = `<span class="who-badge">${esc(names[e.by] ?? "")}</span>`;
+    let ic, title, amt, cls = "";
+    if (e.type === "income") {
+      const l = lines[e.lineId] ?? { icon: "💰", name: "収入" };
+      ic = l.icon || "💰";
+      title = `${esc(l.name)}<span class="kind-badge income">収入</span>`;
+      amt = `+${yen(e.amount)}`;
+      cls = "income";
+    } else {
+      const c = ix.cat(e.categoryId) ?? cats[e.categoryId] ?? { icon: "❓", name: "削除された分類" };
+      const sub = ix.subName(e.categoryId, e.subId);
+      const kind = ix.kindOf(e.categoryId, e.subId);
+      ic = c.icon;
+      title = `${esc(c.name)}${sub && sub !== c.name ? `<span class="sub-name"> › ${esc(sub)}</span>` : ""}`;
+      if (e.type === "advance") {
+        title += `<span class="kind-badge advance">${e.dir === "back" ? "立替が戻った" : "立替"}</span>`;
+        amt = `${e.dir === "back" ? "+" : ""}${yen(e.amount)}`;
+        cls = "advance";
+      } else {
+        if (kind !== "living") title += `<span class="kind-badge ${kind}">${kindName(kind)}</span>`;
+        amt = yen(e.amount);
+      }
+    }
+    return `<div class="exp ${cls}" data-edit="${e.type}:${esc(e.id)}" role="button" tabindex="0" aria-label="直す">
+      <span class="ic">${ic}</span>
+      <div class="t"><div>${title}${who}</div><div>${pay && e.type !== "income" ? `<span class="pay-badge">${pay.icon}${esc(pay.name)}</span>` : ""}${esc(e.memo) || "&nbsp;"}</div></div>
+      <span class="amt num">${amt}</span>
+      <button class="del" data-del="${e.type}:${esc(e.id)}" aria-label="削除">✕</button>
+    </div>`;
+  };
   return `
     <section class="card">
-      <h2>入力した支出（${d.expenses.length}件・${yen(total)}）</h2>
+      <h2>入力した支出（${d.expenses.length}件・${yen(sum(d.expenses))}）</h2>
+      ${advances.length ? `<p class="list-note num">🔁 立替（収入・支出には入りません）: 立て替えた ${yen(advOut)}・戻った ${yen(advBack)}${advOut !== advBack ? `・<strong>まだ戻っていない ${yen(advOut - advBack)}</strong>` : ""}</p>` : ""}
+      ${incomes.length ? `<p class="list-note num">💰 収入（パパだけに見えます）: ${yen(sum(incomes))}</p>` : ""}
+      <p class="muted list-hint">行をタップすると直せます</p>
       ${Object.entries(byDay)
         .map(([day, list]) => {
           const dt = new Date(`${day}T00:00:00+09:00`);
           const label = `${dt.getMonth() + 1}/${dt.getDate()}（${"日月火水木金土"[dt.getDay()]}）`;
-          return `<div class="day">${label}</div>${list
-            .map((e) => {
-              const c = ix.cat(e.categoryId) ?? cats[e.categoryId] ?? { icon: "❓", name: "削除された分類" };
-              const pay = paymentOf(e.payment);
-              const sub = ix.subName(e.categoryId, e.subId);
-              const kind = ix.kindOf(e.categoryId, e.subId);
-              return `<div class="exp">
-                <span class="ic">${c.icon}</span>
-                <div class="t"><div>${esc(c.name)}${sub && sub !== c.name ? `<span class="sub-name"> › ${esc(sub)}</span>` : ""}${kind !== "living" ? `<span class="kind-badge ${kind}">${kindName(kind)}</span>` : ""}<span class="who-badge">${esc(names[e.by] ?? "")}</span></div><div>${pay ? `<span class="pay-badge">${pay.icon}${esc(pay.name)}</span>` : ""}${esc(e.memo) || (pay ? "" : "&nbsp;")}</div></div>
-                <span class="amt num">${yen(e.amount)}</span>
-                <button class="del" data-del="${e.id}" aria-label="削除">✕</button>
-              </div>`;
-            })
-            .join("")}`;
+          return `<div class="day">${label}</div>${list.map(row).join("")}`;
         })
         .join("")}
     </section>`;
@@ -1084,15 +1123,25 @@ function shiftMonth(delta) {
   refresh();
 }
 
-async function removeExpense(id) {
-  const e = state.data.expenses.find((x) => x.id === id);
-  if (!e || !confirm(`${yen(e.amount)} の入力を消しますか？`)) return;
+const TYPE_NAME = { expense: "支出", advance: "立替", income: "収入" };
+const entriesOf = (type) => ({ expense: state.data.expenses, advance: state.data.advances ?? [], income: state.data.incomes ?? [] })[type] ?? [];
+
+async function removeEntry(type, id, ask = true) {
+  const e = entriesOf(type).find((x) => x.id === id);
+  if (!e || (ask && !confirm(`${TYPE_NAME[type]} ${yen(e.amount)} の入力を消しますか？`))) return false;
   try {
-    await api(`/api/expenses/${id}?m=${state.month}`, { method: "DELETE" });
+    await api(`/api/expenses/${id}?m=${e.date.slice(0, 7)}&t=${type}`, { method: "DELETE" });
     await refresh();
+    return true;
   } catch (err) {
     toast(err.message, true);
+    return false;
   }
+}
+
+function openEdit(type, id) {
+  const rec = entriesOf(type).find((x) => x.id === id);
+  if (rec) openAdd(rec.categoryId, rec.subId, { type, rec });
 }
 
 // ---------------- 入力シート ----------------
@@ -1116,8 +1165,16 @@ function countQuick(key) {
   save("quickCounts", JSON.stringify(counts));
 }
 
-function openAdd(categoryId, subId) {
+// edit = { type, rec } なら、履歴の1件を直す（同じ画面に今の内容を入れて開く）
+function openAdd(categoryId, subId, edit) {
   const s = summarize(state.data);
+  const admin = Boolean(state.data.me.admin);
+  const rec = edit?.rec ?? null;
+  // 種類: 支出（いつもはこれ）・立替（収入にも支出にも入らない）・収入（パパだけ）
+  let mode = edit?.type ?? "expense";
+  let dir = rec?.dir === "back" ? "back" : "out";
+  const incomeLines = state.data.incomeLines ?? [];
+  let lineId = rec?.lineId ?? (incomeLines.some((l) => l.id === load("lastLine")) ? load("lastLine") : incomeLines[0]?.id ?? null);
   // 分類は設定の一覧（今ある分類すべて）。生活費の予算の行があれば残りを出す
   const cats = ix.cats.map((c) => ({ ...c, line: s.living.find((l) => l.id === c.id) ?? null }));
   // 費目（中項目）: 分類ごとに前回選んだもの → 分類のいつもの費目
@@ -1129,16 +1186,17 @@ function openAdd(categoryId, subId) {
   let selected = categoryId ?? load("lastCat");
   if (!ix.activeCat(selected)) selected = null;
   let selectedSub = selected ? (ix.isSub(selected, subId) ? subId : subFor(selected)) : null;
-  if (!selected) {
+  if (!selected && !rec) {
     const [c, x] = (quickPicks()[0] ?? "").split("/");
     if (ix.isSub(c, x)) [selected, selectedSub] = [c, x];
   }
   // 支払方法: 前回と同じ（初めてはカード）。ふだんは1つのボタンにたたんでおく
-  let payment = isPayment(load("lastPay")) ? load("lastPay") : "card";
+  let payment = rec ? (isPayment(rec.payment) ? rec.payment : null) : isPayment(load("lastPay")) ? load("lastPay") : "card";
   const thisMonth = todayJst().slice(0, 7) === state.month;
-  const defaultDate = thisMonth ? todayJst() : `${state.month}-01`;
-  let digits = "";
-  let userPicked = Boolean(categoryId); // 費目を自分で選んだら、自動判定で上書きしない
+  const defaultDate = rec?.date ?? (thisMonth ? todayJst() : `${state.month}-01`);
+  const sign = rec && rec.amount < 0 ? -1 : 1; // 返金（マイナスの支出）を直すときは符号を残す
+  let digits = rec ? String(Math.abs(rec.amount)) : "";
+  let userPicked = Boolean(categoryId) || Boolean(rec); // 費目を自分で選んだら、自動判定で上書きしない
   let ocrShop = "";
 
   // iPhoneのキーボードで画面が隠れないよう、金額は画面内のテンキーで入れる
@@ -1146,18 +1204,25 @@ function openAdd(categoryId, subId) {
   const bg = document.createElement("div");
   bg.className = "sheet-bg";
   bg.innerHTML = `
-    <div class="sheet add-sheet" role="dialog" aria-label="支出を入れる">
+    <div class="sheet add-sheet" role="dialog" aria-label="${rec ? "入力を直す" : "支出を入れる"}">
       <div class="sheet-head">
         <button class="ghost" data-close>閉じる</button>
-        <strong>支出を入れる</strong>
-        <label class="ghost receipt-mini" title="レシートで入力">📷 レシート<input type="file" accept="image/*" id="receipt" hidden></label>
+        <strong id="sheet-title"></strong>
+        ${rec ? `<button class="ghost danger" id="del-entry">🗑 消す</button>` : `<label class="ghost receipt-mini" title="レシートで入力">📷 レシート<input type="file" accept="image/*" id="receipt" hidden></label>`}
+      </div>
+      <div class="mode-seg" role="radiogroup" aria-label="種類">${[["expense", "支出"], ["advance", "🔁 立替"], ...(admin ? [["income", "💰 収入"]] : [])]
+        .map(([id, label]) => `<button type="button" data-mode="${id}" aria-pressed="${id === mode}">${label}</button>`)
+        .join("")}</div>
+      <div class="dir-row" id="dir-row" role="radiogroup" aria-label="立替" hidden>
+        <button type="button" data-dir="out" aria-pressed="${dir === "out"}">立て替えた</button>
+        <button type="button" data-dir="back" aria-pressed="${dir === "back"}">返ってきた</button>
       </div>
       <div class="ocr-status" id="ocr-status" aria-live="polite" hidden></div>
       <div class="amount-box">
         <div class="amount num" id="amount" aria-live="polite">¥0</div>
         <div class="after num" id="after"></div>
       </div>
-      <div class="q-title">何に使いましたか？</div>
+      <div class="q-title" id="q-title">何に使いましたか？</div>
       <div class="quick-grid" id="quick" role="radiogroup" aria-label="費目"></div>
       <div class="opt-row">
         <button type="button" class="opt" id="opt-pay" aria-expanded="false"></button>
@@ -1170,33 +1235,43 @@ function openAdd(categoryId, subId) {
         <input type="date" id="date" value="${defaultDate}">
       </div>
       <div class="memo-row" id="memo-row" hidden>
-        <input type="text" id="memo" placeholder="メモ・お店（なくてもOK）" maxlength="100" enterkeyhint="done">
+        <input type="text" id="memo" placeholder="メモ・お店（なくてもOK）" maxlength="100" enterkeyhint="done" value="${esc(rec?.memo ?? "")}">
         <button type="button" class="memo-clear" id="memo-clear" aria-label="メモを消す" hidden>✕</button>
       </div>
       <div class="keypad">${["1", "2", "3", "4", "5", "6", "7", "8", "9", "00", "0", "⌫"]
         .map((k) => `<button type="button" data-key="${k}" ${k === "⌫" ? 'aria-label="1文字消す"' : ""}>${k}</button>`)
         .join("")}</div>
       <button class="primary save-big" id="save" disabled>記録する</button>
+      ${rec?.src === "mf" ? `<p class="muted" style="font-size:12px;margin:0;text-align:center">マネーフォワードから取り込んだ明細です（日付は同じ月の中でだけ変えられます）</p>` : ""}
     </div>`;
   document.body.append(bg);
   const saveBtn = $("#save", bg);
   const close = () => bg.remove();
   const update = () => {
     const n = Number(digits || 0);
-    $("#amount", bg).textContent = yen(n);
-    saveBtn.disabled = !n || !selected;
-    saveBtn.textContent = !n ? "金額を入れてください" : !selected ? "何に使ったか選んでください" : `${yen(n)} を記録する`;
+    $("#amount", bg).textContent = yen(n * sign);
+    const ready = mode === "income" ? Boolean(lineId) : Boolean(selected);
+    saveBtn.disabled = !n || !ready;
+    const verb = rec ? "に直す" : mode === "expense" ? "を記録する" : `を${TYPE_NAME[mode]}で記録する`;
+    saveBtn.textContent = !n ? "金額を入れてください" : !ready ? (mode === "income" ? "収入の種類を選んでください" : "何に使ったか選んでください") : `${yen(n * sign)} ${verb}`;
     const el = $("#after", bg);
     const fmt = (v) => (v < 0 ? `${yen(-v)}超え` : `残り${yen(v)}`);
+    if (mode !== "expense") {
+      el.textContent = mode === "income" ? "収入として記録します（ママには見えません）" : "立替は収入にも支出にも入りません（予算は減りません）";
+      el.className = "after num";
+      return;
+    }
     const kind = selected ? ix.kindOf(selected, selectedSub) : null;
     // 生活費は分類の残り、臨時費はこの月の予定の残り、投資は残りを出さない
-    const c = kind === "living" ? cats.find((x) => x.id === selected)?.line : kind === "special" ? specialLine() : null;
+    let c = kind === "living" ? cats.find((x) => x.id === selected)?.line : kind === "special" ? specialLine() : null;
+    // 直すときは、今の入力の分を残りに戻して計算する
+    if (c && rec && edit.type === "expense" && (kind === "living" ? rec.categoryId === selected && ix.kindOf(rec.categoryId, rec.subId) === "living" : rec.categoryId === selected && rec.subId === selectedSub)) c = { ...c, rest: c.rest + rec.amount };
     if (!c) {
       el.textContent = kind === "invest" ? "投資として記録します（生活費には入りません）" : "";
       el.className = "after num";
       return;
     }
-    const after = c.rest - n;
+    const after = c.rest - n * sign;
     el.textContent = `${kind === "special" ? "臨時費 " : ""}${c.name}: ${fmt(c.rest)}${n ? ` → ${fmt(after)}` : ""}`;
     el.className = `after num ${after < 0 ? "over" : after < c.budget * 0.2 ? "warn" : ""}`;
   };
@@ -1218,6 +1293,19 @@ function openAdd(categoryId, subId) {
 
   // よく使う費目のボタン（7つ）＋「ほかの費目」。押すだけで分類と費目が決まる
   const renderQuick = () => {
+    if (mode === "income") {
+      $("#quick", bg).innerHTML = incomeLines
+        .map((l) => `<button type="button" data-line="${esc(l.id)}" aria-pressed="${l.id === lineId}"><span class="q-ic">${l.icon || "💰"}</span><span class="q-name">${esc(l.name)}</span></button>`)
+        .join("");
+      $("#quick", bg).querySelectorAll("[data-line]").forEach((b) =>
+        b.addEventListener("click", () => {
+          lineId = b.dataset.line;
+          renderQuick();
+          update();
+        })
+      );
+      return;
+    }
     const keys = quickPicks(selected && selectedSub ? `${selected}/${selectedSub}` : null);
     $("#quick", bg).innerHTML =
       keys
@@ -1295,10 +1383,10 @@ function openAdd(categoryId, subId) {
   };
   const syncOpts = () => {
     const p = paymentOf(payment);
-    $("#opt-pay", bg).innerHTML = `${p.icon} ${esc(p.name)} <small>▾</small>`;
+    $("#opt-pay", bg).innerHTML = p ? `${p.icon} ${esc(p.name)} <small>▾</small>` : `💳 支払方法 <small>▾</small>`;
     const d = $("#date", bg).value;
     const dt = new Date(`${d}T00:00:00+09:00`);
-    const dayLabel = d === todayJst() ? "今日" : `${dt.getMonth() + 1}/${dt.getDate()}`;
+    const dayLabel = d === todayJst() ? "今日" : d ? `${dt.getMonth() + 1}/${dt.getDate()}` : "日付";
     $("#opt-date", bg).innerHTML = `📅 ${dayLabel} <small>▾</small>`;
     $("#opt-memo", bg).innerHTML = $("#memo", bg).value ? "✏️ メモあり" : "✏️ メモ";
   };
@@ -1365,7 +1453,7 @@ function openAdd(categoryId, subId) {
   });
 
   // レシートの写真 → 金額・日付・店名・費目を自動入力
-  $("#receipt", bg).addEventListener("change", async (e) => {
+  $("#receipt", bg)?.addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
@@ -1413,18 +1501,27 @@ function openAdd(categoryId, subId) {
   });
   saveBtn.addEventListener("click", async () => {
     saveBtn.disabled = true;
+    const body =
+      mode === "income"
+        ? { type: "income", amount: Number(digits), lineId, memo: $("#memo", bg).value, date: $("#date", bg).value }
+        : { type: mode, amount: Number(digits) * (mode === "expense" ? sign : 1), categoryId: selected, subId: selectedSub, payment, memo: $("#memo", bg).value, date: $("#date", bg).value, shop: ocrShop, ...(mode === "advance" ? { dir } : {}) };
     try {
-      const r = await api("/api/expenses", {
-        method: "POST",
-        body: { amount: Number(digits), categoryId: selected, subId: selectedSub, payment, memo: $("#memo", bg).value, date: $("#date", bg).value, shop: ocrShop },
-      });
-      save("lastCat", selected);
-      if (selectedSub) save(`lastSub:${selected}`, selectedSub);
-      save("lastPay", payment);
-      if (selectedSub) countQuick(`${selected}/${selectedSub}`);
+      const r = rec
+        ? await api(`/api/expenses/${rec.id}?m=${rec.date.slice(0, 7)}&t=${edit.type}`, { method: "PUT", body })
+        : await api("/api/expenses", { method: "POST", body });
+      if (mode === "income") save("lastLine", lineId);
+      else if (!rec) {
+        save("lastCat", selected);
+        if (selectedSub) save(`lastSub:${selected}`, selectedSub);
+        save("lastPay", payment);
+        if (selectedSub) countQuick(`${selected}/${selectedSub}`);
+      }
       close();
       state.month = r.month;
       await refresh();
+      if (rec) return toast(`直しました${r.month !== rec.date.slice(0, 7) ? `（${Number(r.month.slice(5))}月に移しました）` : ""}`);
+      if (mode === "income") return toast("収入を記録しました");
+      if (mode === "advance") return toast(dir === "back" ? "立替が戻ったと記録しました（収入には入りません）" : "立替として記録しました（支出には入りません）");
       const kind = ix.kindOf(selected, selectedSub);
       const after = summarize(state.data);
       if (kind === "invest") toast("投資として記録しました");
@@ -1441,9 +1538,41 @@ function openAdd(categoryId, subId) {
       saveBtn.disabled = false;
     }
   });
-  renderQuick();
+  $("#del-entry", bg)?.addEventListener("click", async () => {
+    if (!confirm(`${TYPE_NAME[edit.type]} ${yen(rec.amount)} の入力を消しますか？`)) return;
+    if (await removeEntry(edit.type, rec.id, false)) {
+      close();
+      toast("消しました");
+    }
+  });
+
+  // 種類（支出・立替・収入）を切り替える。ふだんは支出のままなので、ママの入力の手順は変わらない
+  const setMode = (m) => {
+    mode = m;
+    bg.querySelectorAll("[data-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === m)));
+    $("#sheet-title", bg).textContent = rec ? `${TYPE_NAME[m]}を直す` : `${TYPE_NAME[m]}を入れる`;
+    $("#dir-row", bg).hidden = m !== "advance";
+    $("#q-title", bg).textContent = m === "income" ? "何の収入ですか？" : m === "advance" ? "何を立て替えましたか？" : "何に使いましたか？";
+    $("#opt-pay", bg).hidden = m === "income";
+    if (m === "income") toggle("#opt-pay", "#pay-row", false);
+    const receipt = $(".receipt-mini", bg);
+    if (receipt) receipt.hidden = m === "income";
+    bg.querySelector(".add-sheet").classList.toggle("is-income", m === "income");
+    bg.querySelector(".add-sheet").classList.toggle("is-advance", m === "advance");
+    renderQuick();
+    update();
+  };
+  bg.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
+  bg.querySelectorAll("[data-dir]").forEach((b) =>
+    b.addEventListener("click", () => {
+      dir = b.dataset.dir;
+      bg.querySelectorAll("[data-dir]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.dir === dir)));
+      update();
+    })
+  );
+  $("#memo-clear", bg).hidden = !$("#memo", bg).value;
   syncOpts();
-  update();
+  setMode(mode);
 }
 
 let toastTimer;

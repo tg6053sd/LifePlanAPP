@@ -1,6 +1,7 @@
 // わが家の予算: 画面の処理（ビルド不要の素のJavaScript）
 import { guessCategory } from "/receipt-parse.mjs";
 import { PAYMENTS, KINDS, isPayment, paymentOf, treeIndex, splitByKind, budgetTotals } from "/categories.mjs";
+import { parseCsv, mfRecords } from "/mf-import.mjs";
 const $ = (sel, el = document) => el.querySelector(sel);
 const app = $("#app");
 const yen = (n) => `${n < 0 ? "−" : ""}¥${Math.abs(Math.round(n)).toLocaleString("ja-JP")}`;
@@ -665,7 +666,7 @@ function yearHtml(d) {
 // 月の予算・臨時費（年間予算を月別に）・収入（パパだけ）・分類と費目（パパだけ）。
 // 編集中の内容は state.draft に持ち、「保存」を押すまでサーバーには送らない
 function settingViews(d) {
-  return [["budget", "月の予算"], ["special", "臨時費"], ...(d.me.admin ? [["income", "収入"], ["tree", "分類・費目"]] : [])];
+  return [["budget", "月の予算"], ["special", "臨時費"], ...(d.me.admin ? [["income", "収入"], ["tree", "分類・費目"], ["import", "取り込み"]] : [])];
 }
 
 function openSettings(view) {
@@ -682,6 +683,7 @@ function ensureDraft(d) {
   const view = state.setView;
   const key = draftKey(view);
   if (state.draft?.key === key) return true;
+  if (view === "import") return true; // 取り込みは state.imp を使う（月を変えても選んだファイルは残す）
   if (view === "budget") state.draft = { key, data: structuredClone(d.budget.categories) };
   else if (view === "special") state.draft = { key, data: { plan: structuredClone(d.special.plan), notes: structuredClone(d.special.notes ?? {}) } };
   else if (view === "tree") state.draft = { key, data: d.tree.cats.filter((c) => !c.deleted).map((c) => ({ ...c, subs: c.subs.filter((x) => !x.deleted).map((x) => ({ ...x })) })) };
@@ -712,7 +714,7 @@ function settingsHtml(d) {
   const ready = ensureDraft(d);
   const body = !ready
     ? `<section class="card"><p class="empty">読み込み中…</p></section>`
-    : { budget: budgetForm, special: specialForm, income: incomeForm, tree: treeForm }[state.setView](d);
+    : { budget: budgetForm, special: specialForm, income: incomeForm, tree: treeForm, import: importForm }[state.setView](d);
   return `${seg}${body}<button class="ghost" id="logout">ログアウト</button>`;
 }
 
@@ -861,10 +863,153 @@ function treeForm() {
     <button class="primary" id="save-tree">分類・費目を保存</button>`;
 }
 
+// ---------------- 取り込み（マネーフォワードの明細CSV・家計簿Excelの月別シート） ----------------
+// 1. CSVを選ぶ → 2. 下見（サーバーで費目を合わせ、件数・金額・取り込み済み・アプリで入力済みを月ごとに出す。何も書かない）
+// 3. 月を選んで取り込む（1か月ずつ送る。同じ明細は二重にならない） 4. 必要なら月ごとに取り消す
+const imp = { files: [], records: null, check: null, months: new Set(), fixed: false, income: true, busy: "", done: [] };
+const ym = (m) => `${Number(m.slice(0, 4))}年${Number(m.slice(5))}月`;
+
+function importForm() {
+  const c = imp.check;
+  const kindBadge = (k) => (k === "living" ? "" : `<span class="kind-badge ${k}">${kindName(k)}</span>`);
+  const skipped = c ? Object.entries(c.skipped) : [];
+  const incomeByMonth = new Map();
+  for (const x of c?.income ?? []) (incomeByMonth.get(x.month) ?? incomeByMonth.set(x.month, []).get(x.month)).push(x);
+  return `
+    <section class="card">
+      <h2>マネーフォワードの明細を取り込む</h2>
+      <p class="muted note">マネーフォワードの「入出金明細」のCSV（家計簿Excelの月別シートと同じ列）を選ぶと、まず<b>下見</b>だけします。分類・費目は名前で合わせ、取り込むのは選んだ月だけです。同じ明細は何度取り込んでも二重になりません。取り込んだ分は月ごとに取り消せます（アプリで入力した支出には触りません）。</p>
+      <label class="ghost add imp-file">📄 CSVファイルを選ぶ<input type="file" id="imp-file" accept=".csv,text/csv" multiple hidden></label>
+      ${imp.files.length ? `<p class="muted note">${imp.files.map(esc).join("・")}（${imp.records?.length ?? 0}件）</p>` : ""}
+      ${imp.busy ? `<p class="imp-busy">${esc(imp.busy)}</p>` : ""}
+    </section>
+    ${
+      c
+        ? `<section class="card">
+      <h2>下見</h2>
+      <label class="imp-opt"><input type="checkbox" id="imp-fixed" ${imp.fixed ? "checked" : ""}> 固定費（ローン返済・管理費・生命保険・NISA積立・事業投資）も支出として入れる</label>
+      <p class="muted note">ふだんは予算の「固定費」で数えているので、入れると二重になります。初めは入れないのがおすすめです。</p>
+      <label class="imp-opt"><input type="checkbox" id="imp-income" ${imp.income ? "checked" : ""}> 収入の実績も入れる（空の欄だけ。入っている欄は変えません）</label>
+      <div class="imp-table">
+        <span class="muted"></span><span class="muted">月</span><span class="muted num">件数</span><span class="muted num">支出</span><span class="muted">状態</span>
+        ${c.months
+          .map((m) => {
+            const left = m.count - m.already;
+            const st = m.count && !left ? "取り込み済み" : m.already ? `${m.already}件は取り込み済み` : m.appCount ? `⚠️ アプリで入力済み${m.appCount}件` : m.count ? "" : "収入だけ";
+            return `<input type="checkbox" data-impm="${m.month}" ${imp.months.has(m.month) ? "checked" : ""} aria-label="${ym(m.month)}を取り込む">
+          <span>${ym(m.month)}</span><span class="num">${m.count}</span><span class="num">${yen(m.amount)}</span><span class="muted imp-state">${st}</span>`;
+          })
+          .join("")}
+      </div>
+      <p class="muted note">「アプリで入力済み」の月は、同じ支出が二重にならないか確かめてから選んでください（初めは選んでいません）。</p>
+      ${skipped.length ? `<p class="muted note">取り込まない明細: ${skipped.map(([why, s]) => `${esc(why)} ${s.count}件（${yen(s.amount)}）`).join("・")}</p>` : ""}
+      ${
+        c.unknown.length
+          ? `<div class="imp-warn"><b>費目が見つからない明細（取り込みません）</b>${c.unknown.map((u) => `<div>${esc(u.major)} › ${esc(u.minor)}　${u.count}件 ${yen(u.amount)}</div>`).join("")}<small>「分類・費目」で同じ名前の費目を足すと取り込めます。</small></div>`
+          : `<p class="muted note">✅ すべての明細の分類・費目がアプリにあります。</p>`
+      }
+      <details class="sp-item" ${dk("imp:subs")}><summary><span class="nm">費目ごとの件数と金額</span><span class="muted">${c.subs.length}費目</span></summary>
+        ${c.subs.map((x) => `<div class="imp-sub"><span>${x.icon ?? ""} ${esc(x.cat)} › ${esc(x.sub)} ${kindBadge(x.kind)}${x.hidden ? `<span class="kind-badge">一覧外</span>` : ""}</span><span class="num">${x.count}件</span><span class="num">${yen(x.amount)}</span></div>`).join("")}
+      </details>
+      ${
+        incomeByMonth.size
+          ? `<details class="sp-item" ${dk("imp:inc")}><summary><span class="nm">収入（パパだけに見えます）</span><span class="num">${yen((c.income ?? []).reduce((a, x) => a + x.amount, 0))}</span></summary>
+        ${[...incomeByMonth].map(([m, list]) => `<div class="imp-inc"><b>${ym(m)}</b>${list.map((x) => `<div><span>${esc(x.name)}${x.filled != null && x.filled !== x.amount ? `<small class="muted">（入力済み ${yen(x.filled)} のまま）</small>` : ""}<small class="muted"> ${Object.entries(x.minors).map(([k, v]) => `${esc(k)} ${yen(v)}`).join("・")}</small></span><span class="num">${yen(x.amount)}</span></div>`).join("")}</div>`).join("")}
+      </details>`
+          : ""
+      }
+    </section>
+    <button class="primary" id="imp-apply" ${imp.busy || !imp.months.size ? "disabled" : ""}>選んだ${imp.months.size}か月を取り込む</button>
+    <button class="ghost danger" id="imp-undo" ${imp.busy || !imp.months.size ? "disabled" : ""}>選んだ月の取り込みを取り消す</button>`
+        : ""
+    }
+    ${imp.done.length ? `<section class="card"><h2>結果</h2>${imp.done.map((t) => `<p class="note">${esc(t)}</p>`).join("")}</section>` : ""}`;
+}
+
+// CSVを読む（UTF-8 でなければ、MFのCSVの Shift_JIS として読む）
+async function readCsvFile(file) {
+  const buf = await file.arrayBuffer();
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    return new TextDecoder("shift_jis").decode(buf);
+  }
+}
+
+async function importCheck() {
+  imp.busy = "下見しています…";
+  render();
+  try {
+    imp.check = await api("/api/import", { method: "POST", body: { step: "check", records: imp.records, fixed: imp.fixed } });
+    // 初めは、まだ取り込んでいない分があり、アプリで入力した支出が無い月を選ぶ
+    imp.months = new Set(imp.check.months.filter((m) => m.count > m.already && !m.appCount).map((m) => m.month));
+  } catch (e) {
+    toast(e.message, true);
+  }
+  imp.busy = "";
+  render();
+}
+
+async function importRun(step) {
+  const months = [...imp.months].sort();
+  if (step === "undo" && !confirm(`${months.map(ym).join("・")}の、取り込んだ支出と収入の実績を消しますか？（アプリで入力した支出は残ります）`)) return;
+  imp.done = [];
+  try {
+    for (const [i, m] of months.entries()) {
+      imp.busy = `${step === "apply" ? "取り込んで" : "取り消して"}います… ${ym(m)}（${i + 1}/${months.length}）`;
+      render();
+      const records = step === "apply" ? imp.records.filter((r) => r.date.startsWith(m)) : undefined;
+      const r = await api("/api/import", { method: "POST", body: { step, months: [m], records, fixed: imp.fixed, income: imp.income } });
+      if (step === "apply") {
+        const x = r.months[0] ?? { added: 0, skipped: 0 };
+        const inc = r.income.filter((y) => y.set).length;
+        imp.done.push(`${ym(m)}: 支出${x.added}件を追加${x.skipped ? `（${x.skipped}件は取り込み済み）` : ""}${inc ? `・収入${inc}行` : ""}`);
+      } else imp.done.push(`${ym(m)}: 支出${r.months[0]?.deleted ?? 0}件を取り消し${r.incomeCleared ? `・収入${r.incomeCleared}欄を空に` : ""}`);
+    }
+  } catch (e) {
+    toast(e.message, true);
+    imp.done.push(`止まりました: ${e.message}（もう一度押すと、続きから取り込みます）`);
+  }
+  imp.busy = "";
+  await importCheck();
+  await refresh();
+}
+
+function bindImport() {
+  $("#imp-file")?.addEventListener("change", async (ev) => {
+    const files = [...ev.target.files];
+    if (!files.length) return;
+    try {
+      const all = [];
+      for (const f of files) all.push(...mfRecords(parseCsv(await readCsvFile(f))));
+      imp.files = files.map((f) => f.name);
+      imp.records = [...new Map(all.map((r) => [r.mfId, r])).values()];
+      imp.done = [];
+      await importCheck();
+    } catch (e) {
+      toast(e.message, true);
+    }
+  });
+  $("#imp-fixed")?.addEventListener("change", (ev) => {
+    imp.fixed = ev.target.checked;
+    importCheck();
+  });
+  $("#imp-income")?.addEventListener("change", (ev) => (imp.income = ev.target.checked));
+  app.querySelectorAll("[data-impm]").forEach((el) =>
+    el.addEventListener("change", () => {
+      el.checked ? imp.months.add(el.dataset.impm) : imp.months.delete(el.dataset.impm);
+      render();
+    })
+  );
+  $("#imp-apply")?.addEventListener("click", () => importRun("apply"));
+  $("#imp-undo")?.addEventListener("click", () => importRun("undo"));
+}
+
 // 設定画面の入力・ボタン
 function bindSettings() {
   app.querySelectorAll("[data-setview]").forEach((b) => b.addEventListener("click", () => openSettings(b.dataset.setview)));
   app.querySelectorAll("details[data-dk]").forEach((el) => el.addEventListener("toggle", () => (el.open ? openKeys.add(el.dataset.dk) : openKeys.delete(el.dataset.dk))));
+  if (state.setView === "import") return bindImport();
   const D = state.draft?.data;
   if (!D) return;
   const on = (sel, ev, fn) => app.querySelectorAll(sel).forEach((el) => el.addEventListener(ev, () => fn(el)));

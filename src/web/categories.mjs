@@ -124,6 +124,8 @@ const DEFAULT_KINDS = {
   "social/冠婚葬祭": "special",
   "hobby/旅行": "special",
   "special/家具・家電": "special",
+  "special/その他特別な支出": "special",
+  "car/車両": "special",
   "special/住宅・リフォーム": "special",
   "car/車検・整備": "special",
   "car/自動車保険": "special",
@@ -141,7 +143,7 @@ const DEFAULT_KINDS = {
  * 消した分類・費目は deleted を付けて残す（過去の支出の名前を出すため。入力の選択肢には出さない）。
  */
 export function defaultTree() {
-  return pruneTree({
+  return upgradeKinds(pruneTree({
     v: 1,
     cats: CATEGORY_TREE.map((c) => ({
       id: c.id,
@@ -150,7 +152,20 @@ export function defaultTree() {
       main: c.main,
       subs: c.subs.map((n) => ({ id: n, name: n, kind: DEFAULT_KINDS[`${c.id}/${n}`] ?? "living" })),
     })),
-  });
+  }));
+}
+
+// あとから臨時費にした費目（2026-12-01 サカイさん: 車の購入・その他特別な支出は臨時費で見る）。
+// 保存済みの一覧にも1回だけ当てる（kindsV を付ける。その後に設定画面で生活費へ戻したものは変えない）
+const KIND_UPDATES = [{ v: 1, set: { "car/車両": "special", "special/その他特別な支出": "special" } }];
+export const KINDS_VERSION = KIND_UPDATES.at(-1).v;
+export function upgradeKinds(tree) {
+  if (!tree?.cats) return tree;
+  const todo = KIND_UPDATES.filter((u) => u.v > (tree.kindsV ?? 0));
+  if (!todo.length) return tree;
+  const set = Object.assign({}, ...todo.map((u) => u.set));
+  const cats = tree.cats.map((c) => ({ ...c, subs: c.subs.map((x) => (set[`${c.id}/${x.id}`] ? { ...x, kind: set[`${c.id}/${x.id}`] } : x)) }));
+  return { ...tree, kindsV: KINDS_VERSION, cats };
 }
 
 // 家計簿Excelの「予実」（2026年1〜10月）で実績が無かった費目（2026-12-01 サカイさんの依頼で入力の一覧から外す）。

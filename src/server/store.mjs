@@ -46,6 +46,13 @@ export function memoryStore() {
     async putExpense(month, e) {
       items.set(k(pk(month), sk(e)), { data: structuredClone(e) });
     },
+    // 取り込み用: 支出をまとめて書く・消す（キーは支出の createdAt と id から決まる）
+    async putExpenses(month, list) {
+      for (const e of list) items.set(k(pk(month), sk(e)), { data: structuredClone(e) });
+    },
+    async deleteExpenses(month, list) {
+      for (const e of list) items.delete(k(pk(month), sk(e)));
+    },
     async listRules() {
       return [...items.entries()].filter(([key]) => key.startsWith("RULES|")).map(([, v]) => structuredClone(v.data));
     },
@@ -81,6 +88,20 @@ function dynamoStore(table) {
       const d = await import("@aws-sdk/lib-dynamodb");
       return { doc: d.DynamoDBDocumentClient.from(new DynamoDBClient({})), d };
     })());
+
+  // 25件ずつまとめて書く。書ききれなかった分（書き込みの枠を超えたとき）は少し待って書き直す
+  async function batchWrite(requests) {
+    const { doc, d } = await lib();
+    for (let i = 0; i < requests.length; i += 25) {
+      let pending = requests.slice(i, i + 25);
+      for (let tries = 0; pending.length; tries++) {
+        if (tries > 8) throw new Error("書き込みが混み合っています。少し待ってからもう一度取り込んでください");
+        if (tries) await new Promise((r) => setTimeout(r, 200 * 2 ** tries));
+        const r = await doc.send(new d.BatchWriteCommand({ RequestItems: { [table]: pending } }));
+        pending = r.UnprocessedItems?.[table] ?? [];
+      }
+    }
+  }
 
   return {
     async getDoc(p, s) {
@@ -129,6 +150,12 @@ function dynamoStore(table) {
     async putExpense(month, e) {
       const { doc, d } = await lib();
       await doc.send(new d.PutCommand({ TableName: table, Item: { PK: pk(month), SK: sk(e), data: e } }));
+    },
+    async putExpenses(month, list) {
+      await batchWrite(list.map((e) => ({ PutRequest: { Item: { PK: pk(month), SK: sk(e), data: e } } })));
+    },
+    async deleteExpenses(month, list) {
+      await batchWrite(list.map((e) => ({ DeleteRequest: { Key: { PK: pk(month), SK: sk(e) } } })));
     },
     async listRules() {
       const { doc, d } = await lib();

@@ -447,3 +447,97 @@ test("Excelの予実で実績の無い費目は入力の一覧に出さない（
   const wife = await login("wife");
   assert.equal((await call("POST", "/api/expenses", { token: wife, body: { amount: 100, categoryId: "food", subId: "朝ご飯", date: "2026-12-02" } })).status, 400);
 });
+
+// ---------------- 取り込み（マネーフォワードの明細） ----------------
+const { parseCsv, mfRecords, importId } = await import("../src/web/mf-import.mjs");
+const MF_CSV = `﻿計算対象,日付,内容,金額（円）,保有金融機関,大項目,中項目,メモ,振替,ID
+1,2025/03/31,でんき,-10000,テストカード,水道・光熱費,電気代,,0,id-a
+1,2025/03/30,"スーパー ""A""",-3000,財布,食費,食料品,特売,0,id-b
+1,2025/03/29,ニトリ,-50000,テスト銀行,特別な支出,家具・家電,,0,id-c
+1,2025/03/28,住宅ローン,-90000,テスト銀行,住宅,ローン返済,,0,id-d
+0,2025/03/27,カード引き落とし,-80000,テスト銀行,未分類,未分類,,1,id-e
+1,2025/03/25,給与,600000,テスト銀行,収入,給与,,0,id-f
+1,2025/03/25,なぞ,-100,財布,謎の分類,謎,,0,id-g
+1,2025/04/02,カフェ,-500,財布,食費,カフェ,,0,id-h
+`;
+const mfRows = () => mfRecords(parseCsv(MF_CSV));
+
+test("取り込み: CSVを読む（くくり・BOM・振替）", () => {
+  const r = mfRows();
+  assert.equal(r.length, 8);
+  assert.equal(r[1].content, 'スーパー "A"');
+  assert.equal(r[1].date, "2025-03-30");
+  assert.equal(r[4].transfer, true);
+  assert.equal(importId("x"), importId("x"));
+  assert.notEqual(importId("x"), importId("y"));
+  assert.throws(() => mfRecords(parseCsv("a,b\n1,2")), /マネーフォワード/);
+});
+
+test("取り込み: 下見は何も書かず、費目の対応・入れない明細・収入を返す", async () => {
+  const t = await login("husband");
+  const r = await call("POST", "/api/import", { token: t, body: { step: "check", records: mfRows() } });
+  assert.equal(r.status, 200);
+  const mar = r.data.months.find((m) => m.month === "2025-03");
+  assert.equal(mar.count, 3); // 電気代・食料品・家具家電（ローン返済は固定費なので入れない）
+  assert.equal(mar.amount, 63000);
+  assert.equal(mar.special, 50000);
+  assert.equal(r.data.skipped["固定費"].count, 1);
+  assert.equal(r.data.skipped["振替・計算対象外"].count, 1);
+  assert.deepEqual(r.data.unknown.map((u) => u.major), ["謎の分類"]);
+  assert.ok(r.data.subs.find((s) => s.sub === "カフェ").hidden); // 一覧から外した費目にも入る
+  assert.equal(r.data.income[0].name, "給与");
+  assert.equal(r.data.income[0].amount, 600000);
+  const m = await call("GET", "/api/month", { token: t, q: { m: "2025-03" } });
+  assert.equal(m.data.expenses.length, 0);
+  // ママは取り込めない
+  assert.equal((await call("POST", "/api/import", { token: await login("wife"), body: { step: "check", records: mfRows() } })).status, 403);
+});
+
+test("取り込み: 2回取り込んでも二重にならず、取り消しは取り込んだ分だけ消す", async () => {
+  const t = await login("husband");
+  await call("POST", "/api/expenses", { token: t, body: { amount: 777, categoryId: "food", date: "2025-03-15" } });
+  const body = { step: "apply", months: ["2025-03"], records: mfRows(), income: true };
+  const a = await call("POST", "/api/import", { token: t, body });
+  assert.equal(a.data.months[0].added, 3);
+  assert.equal(a.data.income.filter((x) => x.set).length, 1);
+  const b = await call("POST", "/api/import", { token: t, body });
+  assert.equal(b.data.months[0].added, 0);
+  assert.equal(b.data.months[0].skipped, 3);
+  let m = await call("GET", "/api/month", { token: t, q: { m: "2025-03" } });
+  assert.equal(m.data.expenses.length, 4);
+  const shop = m.data.expenses.find((e) => e.memo.startsWith("スーパー"));
+  assert.equal(shop.payment, "cash");
+  assert.equal(shop.subId, "食料品");
+  assert.equal(shop.amount, 3000);
+  assert.equal(m.data.expenses.find((e) => e.subId === "電気代").payment, "card");
+  // 4月は選んでいないので入らない
+  assert.equal((await call("GET", "/api/month", { token: t, q: { m: "2025-04" } })).data.expenses.length, 0);
+  // 収入の実績（空の欄だけ）
+  let inc = await call("GET", "/api/income", { token: t, q: { y: "2025" } });
+  assert.equal(inc.data.lines.find((l) => l.id === "salary").actual[2], 600000);
+  // 下見: 取り込み済み・アプリで入力済みの件数
+  const c = await call("POST", "/api/import", { token: t, body: { step: "check", records: mfRows() } });
+  const mar = c.data.months.find((x) => x.month === "2025-03");
+  assert.equal(mar.already, 3);
+  assert.equal(mar.appCount, 1);
+  // 取り消し
+  const u = await call("POST", "/api/import", { token: t, body: { step: "undo", months: ["2025-03"] } });
+  assert.equal(u.data.months[0].deleted, 3);
+  assert.equal(u.data.incomeCleared, 1);
+  m = await call("GET", "/api/month", { token: t, q: { m: "2025-03" } });
+  assert.deepEqual(m.data.expenses.map((e) => e.amount), [777]);
+  inc = await call("GET", "/api/income", { token: t, q: { y: "2025" } });
+  assert.equal(inc.data.lines.find((l) => l.id === "salary").actual[2], null);
+});
+
+test("取り込み: 収入の実績がもう入っている欄は変えない", async () => {
+  const t = await login("husband");
+  const cur = (await call("GET", "/api/income", { token: t, q: { y: "2024" } })).data.lines;
+  cur.find((l) => l.id === "salary").actual[2] = 555;
+  await call("PUT", "/api/income", { token: t, body: { year: "2024", lines: cur } });
+  const rows = mfRows().map((r) => ({ ...r, date: r.date.replace("2025", "2024") }));
+  const a = await call("POST", "/api/import", { token: t, body: { step: "apply", months: ["2024-03"], records: rows, income: true } });
+  assert.equal(a.data.income[0].set, false);
+  const inc = await call("GET", "/api/income", { token: t, q: { y: "2024" } });
+  assert.equal(inc.data.lines.find((l) => l.id === "salary").actual[2], 555);
+});

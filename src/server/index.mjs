@@ -8,6 +8,7 @@ import { checkPasscode, issueToken, verifyToken } from "./auth.mjs";
 import { shopKey, findDate, guessCategory } from "../web/receipt-parse.mjs";
 import { readReceiptImage } from "./ocr.mjs";
 import { isPayment, isKind, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, pruneTree, treeIndex, normalizeBudget, splitByKind, budgetTotals } from "../web/categories.mjs";
+import { planImport } from "../web/mf-import.mjs";
 
 // AIでのレシート読み取りは月にこの回数まで（1回 約2.5円 → 120回で約300円）
 const OCR_MONTHLY_LIMIT = Number(process.env.OCR_MONTHLY_LIMIT || 120);
@@ -147,7 +148,9 @@ async function route(event) {
       ids.add(id);
       return { id, name, icon: [...String(l.icon ?? "")].slice(0, 2).join(""), plan: twelve(l.plan, false), actual: twelve(l.actual, true) };
     });
-    await store.putDoc(`YEAR#${year}`, "INCOME", { lines, updatedAt: new Date().toISOString(), updatedBy: me.id });
+    // 取り込んだ欄の記録（取り消し用）は残す
+    const imported = (await store.getDoc(`YEAR#${year}`, "INCOME"))?.imported;
+    await store.putDoc(`YEAR#${year}`, "INCOME", { lines, ...(imported ? { imported } : {}), updatedAt: new Date().toISOString(), updatedBy: me.id });
     return json(200, { year, ...(await incomeFor(year)) });
   }
 
@@ -171,6 +174,15 @@ async function route(event) {
       })
     );
     return json(200, { month, tree, categories: current.categories, months: rows });
+  }
+
+  // 取り込み: マネーフォワードの明細（家計簿Excelの月別シートと同じ列）。パパだけ
+  //   step=check … 下見（何も書かない）。月ごとの件数・金額、取り込み済み・アプリで入力済みの件数、費目の対応、入れられない明細
+  //   step=apply … months の月だけ書く。同じ明細（同じ id）がすでにあれば書かない。収入は実績が空の欄だけ埋める
+  //   step=undo  … months の月の、取り込んだ支出（src=mf）と取り込んだ収入の実績を消す。アプリで入力したものには触らない
+  if (method === "POST" && path === "/api/import") {
+    if (!me.admin) throw new HttpError(403, "取り込みはパパだけができます");
+    return json(200, await runImport(body, me));
   }
 
   if (method === "POST" && path === "/api/expenses") {
@@ -415,6 +427,167 @@ async function yearReport(year, me) {
     return { key, catName: c?.name ?? "削除された分類", icon: c?.icon ?? "❓", name: ix.subName(cid, sid) || "（費目なし）", plan: special.plan[key] ?? Array(12).fill(0), actual: specialActual[key] ?? Array(12).fill(0), note: special.notes[key] ?? "" };
   });
   return { year, months: rows, special: items, ...(income ? { income: income.lines } : {}) };
+}
+
+// ---------------- 取り込み（マネーフォワードの明細） ----------------
+const str = (v, n) => String(v ?? "").slice(0, n);
+
+function importRecords(list) {
+  if (!Array.isArray(list) || list.length > 6000) throw new HttpError(400, "明細が多すぎます（1回6000件まで）");
+  return list.map((r) => {
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(r?.date ?? "") ? r.date : null;
+    const amount = Math.round(Number(r?.amount));
+    if (!date || !Number.isFinite(amount) || Math.abs(amount) > 100_000_000 || !r.mfId) throw new HttpError(400, "明細の形が正しくありません");
+    return { mfId: str(r.mfId, 80), date, calc: r.calc !== false, transfer: r.transfer === true, content: str(r.content, 100), amount, inst: str(r.inst, 60), major: str(r.major, 30), minor: str(r.minor, 30), memo: str(r.memo, 100) };
+  });
+}
+
+async function runImport(body, me) {
+  const step = body.step;
+  if (!["check", "apply", "undo"].includes(step)) throw new HttpError(400, "step が正しくありません");
+  const monthsWanted = Array.isArray(body.months) ? body.months.filter((m) => /^\d{4}-(0[1-9]|1[0-2])$/.test(m)) : null;
+  if (step !== "check" && !monthsWanted?.length) throw new HttpError(400, "取り込む月を選んでください");
+  if (step !== "check" && monthsWanted.length > 3) throw new HttpError(400, "一度に3か月までにしてください");
+
+  if (step === "undo") {
+    const out = [];
+    for (const m of monthsWanted) {
+      const mine = (await store.listExpenses(m)).filter((e) => e.src === "mf");
+      await store.deleteExpenses(m, mine);
+      out.push({ month: m, deleted: mine.length });
+    }
+    const incomeCleared = await undoIncome(monthsWanted, me);
+    return { step, months: out, incomeCleared };
+  }
+
+  const ix = treeIndex(await loadTree());
+  const plan = planImport(importRecords(body.records), ix, { fixed: Boolean(body.fixed) });
+  const byMonth = new Map();
+  for (const x of plan.expenses) (byMonth.get(x.month) ?? byMonth.set(x.month, []).get(x.month)).push(x.item);
+  const incomeMonths = new Set(plan.income.map((x) => x.month));
+  const months = [...new Set([...byMonth.keys(), ...incomeMonths])].sort().filter((m) => !monthsWanted || monthsWanted.includes(m));
+
+  if (step === "apply") {
+    const out = [];
+    for (const m of months) {
+      const items = byMonth.get(m) ?? [];
+      const have = new Set((await store.listExpenses(m)).map((e) => e.id));
+      const fresh = items.filter((e) => !have.has(e.id));
+      await store.putExpenses(m, fresh);
+      out.push({ month: m, added: fresh.length, skipped: items.length - fresh.length });
+    }
+    const income = body.income ? await applyIncome(plan.income.filter((x) => months.includes(x.month)), me) : [];
+    return { step, months: out, income };
+  }
+
+  // 下見
+  const rows = [];
+  for (const m of months) {
+    const items = byMonth.get(m) ?? [];
+    const existing = await store.listExpenses(m);
+    const have = new Set(existing.map((e) => e.id));
+    const app = existing.filter((e) => e.src !== "mf");
+    const k = splitByKind(items, ix);
+    rows.push({
+      month: m,
+      count: items.length,
+      amount: items.reduce((a, e) => a + e.amount, 0),
+      living: k.livingTotal,
+      special: k.specialTotal,
+      invest: k.investTotal,
+      already: items.filter((e) => have.has(e.id)).length,
+      appCount: app.length,
+      appAmount: app.reduce((a, e) => a + e.amount, 0),
+    });
+  }
+  // 分類・費目ごとの件数と金額（どこに入るかの確認用）
+  const subs = new Map();
+  for (const { item: e } of plan.expenses) {
+    if (monthsWanted && !monthsWanted.includes(e.date.slice(0, 7))) continue;
+    const key = `${e.categoryId}/${e.subId}`;
+    const s = subs.get(key) ?? { key, cat: ix.cat(e.categoryId)?.name, icon: ix.cat(e.categoryId)?.icon, sub: ix.subName(e.categoryId, e.subId), kind: ix.kindOf(e.categoryId, e.subId), hidden: !ix.isSub(e.categoryId, e.subId), count: 0, amount: 0 };
+    s.count++;
+    s.amount += e.amount;
+    subs.set(key, s);
+  }
+  // 収入: 月ごと・行ごとの合計と、すでに実績が入っているか
+  const income = [];
+  for (const y of [...new Set([...incomeMonths].map((m) => m.slice(0, 4)))]) {
+    const lines = (await incomeFor(y)).lines;
+    for (const x of plan.income) {
+      if (!x.month.startsWith(y) || (monthsWanted && !monthsWanted.includes(x.month))) continue;
+      const l = pickIncomeLine(lines, x.line);
+      const mi = Number(x.month.slice(5)) - 1;
+      let row = income.find((r) => r.month === x.month && r.line === l?.id);
+      if (!row) income.push((row = { month: x.month, line: l?.id ?? null, name: l?.name ?? "（収入の行がありません）", amount: 0, minors: {}, filled: l?.actual[mi] != null ? l.actual[mi] : null }));
+      row.amount += x.amount;
+      row.minors[x.minor] = (row.minors[x.minor] ?? 0) + x.amount;
+    }
+  }
+  return {
+    step,
+    months: rows,
+    subs: [...subs.values()].sort((a, b) => b.amount - a.amount),
+    income: income.sort((a, b) => (a.month < b.month ? -1 : a.month > b.month ? 1 : 0)),
+    skipped: plan.skipped,
+    unknown: plan.unknown,
+  };
+}
+
+// 収入の行: MF の中項目に合う行（給与・賞与・家賃収入）→ 無ければ「その他の収入」→ 最後の行
+function pickIncomeLine(lines, id) {
+  return lines.find((l) => l.id === id) ?? lines.find((l) => l.id === "other") ?? lines.at(-1) ?? null;
+}
+
+// 収入の実績を、空の欄だけ埋める。埋めた欄は imported に覚えておく（取り消し用）
+async function applyIncome(list, me) {
+  const out = [];
+  for (const y of [...new Set(list.map((x) => x.month.slice(0, 4)))]) {
+    const doc = (await store.getDoc(`YEAR#${y}`, "INCOME")) ?? { lines: (await incomeFor(y)).lines };
+    const imported = doc.imported ?? {};
+    const sums = new Map();
+    for (const x of list.filter((x) => x.month.startsWith(y))) {
+      const l = pickIncomeLine(doc.lines, x.line);
+      if (!l) continue;
+      const key = `${l.id}|${Number(x.month.slice(5)) - 1}`;
+      sums.set(key, (sums.get(key) ?? 0) + x.amount);
+    }
+    let changed = false;
+    for (const [key, amount] of sums) {
+      const [id, mi] = key.split("|");
+      const l = doc.lines.find((x) => x.id === id);
+      if (l.actual[mi] != null) {
+        out.push({ month: `${y}-${String(Number(mi) + 1).padStart(2, "0")}`, line: l.name, amount, set: false });
+        continue;
+      }
+      l.actual[mi] = Math.max(0, amount);
+      (imported[id] ??= {})[mi] = l.actual[mi];
+      changed = true;
+      out.push({ month: `${y}-${String(Number(mi) + 1).padStart(2, "0")}`, line: l.name, amount, set: true });
+    }
+    if (changed) await store.putDoc(`YEAR#${y}`, "INCOME", { ...doc, imported, updatedAt: new Date().toISOString(), updatedBy: me.id });
+  }
+  return out;
+}
+
+// 取り込んだ収入の実績を消す（取り込んだあとに手で直した欄は残す）
+async function undoIncome(months, me) {
+  let n = 0;
+  for (const y of [...new Set(months.map((m) => m.slice(0, 4)))]) {
+    const doc = await store.getDoc(`YEAR#${y}`, "INCOME");
+    if (!doc?.imported) continue;
+    for (const m of months.filter((m) => m.startsWith(y))) {
+      const mi = String(Number(m.slice(5)) - 1);
+      for (const [id, cells] of Object.entries(doc.imported)) {
+        if (!(mi in cells)) continue;
+        const l = doc.lines.find((x) => x.id === id);
+        if (l && l.actual[mi] === cells[mi]) (l.actual[mi] = null), n++;
+        delete cells[mi];
+      }
+    }
+    await store.putDoc(`YEAR#${y}`, "INCOME", { ...doc, updatedAt: new Date().toISOString(), updatedBy: me.id });
+  }
+  return n;
 }
 
 class HttpError extends Error {

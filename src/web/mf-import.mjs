@@ -8,9 +8,6 @@
 //   - すでにある支出（同じ id）は上書きしない
 //   - 取り込んだ支出には src: "mf" を付ける（取り消しはこれだけを消す。アプリで入力した支出には触らない）
 
-// 予算の「固定費」の行で数えている費目（初期は取り込まない。入れると固定費と二重に数えるため）
-export const FIXED_LIKE = ["housing/ローン返済", "housing/管理費・積立金", "insure/生命保険", "other/積立NISA・投信", "other/事業投資"];
-
 // MF の収入の中項目 → アプリの収入の行（id）。ここに無いものは「その他の収入」
 const INCOME_LINE = { 給与: "salary", ボーナス: "bonus", 賞与: "bonus", 不動産所得: "rent" };
 export const incomeLineFor = (minor) => INCOME_LINE[minor] ?? "other";
@@ -99,14 +96,13 @@ export function importId(mfId) {
 /**
  * 明細を、アプリの支出・収入に振り分ける（書き込みはしない）
  *   ix: treeIndex（分類・費目は名前で合わせる。一覧から外した費目にも入れる）
- *   opts.fixed: 固定費の費目も支出として入れるか
  * 戻り値:
  *   expenses: [{ month, item }]  … item は保存する支出そのもの
  *   income:   [{ month, line, minor, amount }]
  *   skipped:  { 理由: { count, amount } }
  *   unknown:  [{ major, minor, count, amount }] … 分類・費目が見つからず入れられない明細
  */
-export function planImport(records, ix, opts = {}) {
+export function planImport(records, ix) {
   const expenses = [];
   const income = [];
   const skipped = {};
@@ -140,10 +136,6 @@ export function planImport(records, ix, opts = {}) {
       u.count++;
       u.amount += -r.amount;
       unknown.set(k, u);
-      continue;
-    }
-    if (!opts.fixed && FIXED_LIKE.includes(`${c.id}/${sub.id}`)) {
-      skip("固定費", r);
       continue;
     }
     const memo = [r.content, r.memo].filter(Boolean).join(" ").slice(0, 100);

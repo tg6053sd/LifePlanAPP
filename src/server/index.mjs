@@ -7,7 +7,7 @@ import { DEFAULT_CATEGORIES, DEFAULT_INCOME, MEMBERS } from "./defaults.mjs";
 import { checkPasscode, issueToken, verifyToken } from "./auth.mjs";
 import { shopKey, findDate, guessCategory } from "../web/receipt-parse.mjs";
 import { readReceiptImage } from "./ocr.mjs";
-import { isPayment, isKind, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, pruneTree, upgradeKinds, KINDS_VERSION, treeIndex, normalizeBudget, splitByKind, budgetTotals } from "../web/categories.mjs";
+import { isPayment, isKind, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, pruneTree, upgradeKinds, KINDS_VERSION, treeIndex, normalizeBudget, splitByKind, budgetTotal } from "../web/categories.mjs";
 import { planImport } from "../web/mf-import.mjs";
 
 // AIでのレシート読み取りは月にこの回数まで（1回 約2.5円 → 120回で約300円）
@@ -94,7 +94,7 @@ async function route(event) {
     });
   }
 
-  // 年間: 1〜12月の 収入・生活費（日々の分＋固定費）・臨時費・投資 の予算と実績。収入はパパにだけ返す
+  // 年間: 1〜12月の 収入・生活費・臨時費・投資 の予算と実績。収入はパパにだけ返す
   if (method === "GET" && path === "/api/year") {
     const year = /^\d{4}$/.test(q.y ?? "") ? q.y : todayJst().slice(0, 4);
     return json(200, await yearReport(year, me));
@@ -216,7 +216,7 @@ async function route(event) {
     if (!(await store.countOcr(today.slice(0, 7), OCR_MONTHLY_LIMIT)))
       throw new HttpError(429, `今月のAI読み取り回数（${OCR_MONTHLY_LIMIT}回）を使い切りました。iPhoneの中での読み取りに切り替えます`);
     const ix = treeIndex(await loadTree());
-    // AIには「分類/費目」の組から選ばせる（今ある分類・費目のうち、投資の費目以外。固定費は選ばせない）
+    // AIには「分類/費目」の組から選ばせる（今ある分類・費目のうち、投資の費目以外）
     const categories = ix.cats.map((c) => ({ ...c, subs: c.subs.filter((x) => x.kind !== "invest") })).filter((c) => c.subs.length);
     let r;
     try {
@@ -245,7 +245,7 @@ async function route(event) {
     if (!me.admin) throw new HttpError(403, "予算の変更はパパだけができます");
     const month = monthParam(body.month);
     const categories = validateCategories(body.categories);
-    if (!categories.some((c) => c.group !== "fixed")) throw new HttpError(400, "生活費の分類がありません");
+
     await store.putBudget(month, { v: 2, categories, updatedAt: new Date().toISOString(), updatedBy: me.id });
     return json(200, { month, budget: await store.getBudget(month) });
   }
@@ -287,8 +287,7 @@ function validateCategories(list) {
     const budget = Math.round(Number(c.budget));
     if (!/^[\w-]+$/.test(id) || ids.has(id) || !name || !Number.isFinite(budget) || budget < 0) throw new HttpError(400, `費目「${name || id}」が正しくありません`);
     ids.add(id);
-    const fixed = c.group === "fixed";
-    return { id, name, icon: [...String(c.icon ?? "")].slice(0, 2).join(""), group: fixed ? "fixed" : "living", ...(fixed ? { kind: c.kind === "invest" ? "invest" : "living" } : {}), budget, note: String(c.note ?? "").slice(0, 60) };
+    return { id, name, icon: [...String(c.icon ?? "")].slice(0, 2).join(""), group: "living", budget, note: String(c.note ?? "").slice(0, 60) };
   });
 }
 
@@ -398,7 +397,7 @@ async function yearReport(year, me) {
   const specialActual = {};
   const rows = months.map((m, i) => {
     const budget = normalizeBudget(budgets[i], ix);
-    const t = budgetTotals(budget);
+    const daily = budgetTotal(budget);
     const k = splitByKind(expenses[i].map(migrateExpense), ix);
     for (const [key, v] of Object.entries(k.special)) (specialActual[key] ??= Array(12).fill(0))[i] += v;
     const started = m <= thisMonth;
@@ -407,9 +406,9 @@ async function yearReport(year, me) {
       month: m,
       started,
       hasBudget: Boolean(budget),
-      budget: { daily: t.daily, fixed: t.fixed, special: specialPlan, invest: t.invest },
-      // 固定費（引き落とし）は入力しないので、始まった月は予算どおりに出ていったとみなす
-      actual: { daily: k.livingTotal, fixed: started ? t.fixed : 0, special: k.specialTotal, invest: (started ? t.invest : 0) + k.investTotal },
+      // 投資は予算を立てない（実績だけ）
+      budget: { daily, special: specialPlan, invest: 0 },
+      actual: { daily: k.livingTotal, special: k.specialTotal, invest: k.investTotal },
       count: expenses[i].length,
     };
     if (income) {
@@ -461,7 +460,7 @@ async function runImport(body, me) {
   }
 
   const ix = treeIndex(await loadTree());
-  const plan = planImport(importRecords(body.records), ix, { fixed: Boolean(body.fixed) });
+  const plan = planImport(importRecords(body.records), ix);
   const byMonth = new Map();
   for (const x of plan.expenses) (byMonth.get(x.month) ?? byMonth.set(x.month, []).get(x.month)).push(x.item);
   const incomeMonths = new Set(plan.income.map((x) => x.month));

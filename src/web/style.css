@@ -397,3 +397,28 @@ select { border: 1.5px solid var(--line); background: var(--card); border-radius
 .imp-sub, .imp-inc > div { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; font-size: 13px; padding: 4px 0; }
 .imp-inc > div { grid-template-columns: minmax(0, 1fr) auto; }
 .imp-inc { padding: 6px 0; border-top: 1px dashed var(--line); font-size: 13px; }
+
+/* ---- 種類（支出・立替・収入）と、履歴から直す ---- */
+:root { --income: #15803d; --income-soft: #dcfce7; --advance: #b45309; --advance-soft: #fef3c7; }
+@media (prefers-color-scheme: dark) { :root { --income: #4ade80; --income-soft: #12301d; --advance: #fbbf24; --advance-soft: #3a2a0c; } }
+.mode-seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; background: var(--line); border-radius: 12px; padding: 3px; }
+.mode-seg button { border: 0; background: none; border-radius: 9px; padding: 4px; font-size: 14px; font-weight: 700; color: var(--muted); }
+.mode-seg button[aria-pressed="true"] { background: var(--card); color: var(--text, inherit); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15); }
+.mode-seg button[data-mode="advance"][aria-pressed="true"] { color: var(--advance); }
+.mode-seg button[data-mode="income"][aria-pressed="true"] { color: var(--income); }
+.dir-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.dir-row[hidden] { display: none; }
+.dir-row button { border: 2px solid var(--line); background: var(--card); border-radius: 12px; padding: 8px 4px; font-size: 15px; font-weight: 700; color: inherit; }
+.dir-row button[aria-pressed="true"] { border-color: var(--advance); background: var(--advance-soft); color: var(--advance); }
+.opt-row { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; }
+.opt[hidden] { display: none; }
+.add-sheet.is-income .amount { color: var(--income); }
+.add-sheet.is-advance .amount { color: var(--advance); }
+.kind-badge.advance { background: var(--advance-soft); color: var(--advance); }
+.kind-badge.income { background: var(--income-soft); color: var(--income); }
+.exp[data-edit] { cursor: pointer; }
+.exp[data-edit]:active { background: var(--accent-soft); }
+.exp.advance .amt { color: var(--advance); }
+.exp.income .amt { color: var(--income); }
+.list-note { font-size: 13px; margin: -4px 0 6px; }
+.list-hint { font-size: 12px; margin: 0 0 4px; }

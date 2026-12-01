@@ -575,3 +575,102 @@ test("区分の更新: 車両・その他特別な支出は臨時費（保存済
   const back = { ...old, kindsV: 1 };
   assert.equal(kind(upgradeKinds(back), "car", "車両"), "living");
 });
+
+test("支出を直す: 金額・費目・日付（別の月へ）を変えられる。誰が入れたかは残る", async () => {
+  const w = await login("wife");
+  const h = await login("husband");
+  const a = await call("POST", "/api/expenses", { token: w, body: { amount: 500, categoryId: "food", subId: "外食", date: "2027-03-10" } });
+  const id = a.data.expense.id;
+  const r = await call("PUT", `/api/expenses/${id}`, { token: h, q: { m: "2027-03", t: "expense" }, body: { amount: 650, categoryId: "daily", subId: "日用品", payment: "cash", memo: "直した", date: "2027-04-02" } });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.month, "2027-04");
+  assert.equal((await call("GET", "/api/month", { token: w, q: { m: "2027-03" } })).data.expenses.length, 0);
+  const apr = (await call("GET", "/api/month", { token: w, q: { m: "2027-04" } })).data.expenses;
+  assert.equal(apr.length, 1);
+  assert.equal(apr[0].id, id);
+  assert.equal(apr[0].amount, 650);
+  assert.equal(apr[0].subId, "日用品");
+  assert.equal(apr[0].by, "wife");
+  assert.equal(apr[0].updatedBy, "husband");
+  assert.equal(apr[0].createdAt, a.data.expense.createdAt);
+  // 見つからない・不正な内容
+  assert.equal((await call("PUT", `/api/expenses/nope`, { token: w, q: { m: "2027-04" }, body: { amount: 1, categoryId: "food", date: "2027-04-02" } })).status, 404);
+  assert.equal((await call("PUT", `/api/expenses/${id}`, { token: w, q: { m: "2027-04" }, body: { amount: 0, categoryId: "food", date: "2027-04-02" } })).status, 400);
+  await call("DELETE", `/api/expenses/${id}`, { token: w, q: { m: "2027-04" } });
+});
+
+test("立替: 費目つきで入れられるが、生活費・臨時費・年間の累計・レポートには入らない。支出との切り替えもできる", async () => {
+  const w = await login("wife");
+  const out = await call("POST", "/api/expenses", { token: w, body: { type: "advance", amount: 12000, categoryId: "social", subId: "飲み会", memo: "幹事", date: "2027-05-08" } });
+  assert.equal(out.status, 201);
+  assert.equal(out.data.expense.dir, "out");
+  const back = await call("POST", "/api/expenses", { token: w, body: { type: "advance", dir: "back", amount: 10000, categoryId: "social", subId: "飲み会", date: "2027-05-09" } });
+  assert.equal(back.data.expense.dir, "back");
+  assert.equal((await call("POST", "/api/expenses", { token: w, body: { type: "advance", amount: -5, categoryId: "social", date: "2027-05-09" } })).status, 400);
+  let m = (await call("GET", "/api/month", { token: w, q: { m: "2027-05" } })).data;
+  assert.equal(m.expenses.length, 0);
+  assert.equal(m.advances.length, 2);
+  const h = await login("husband");
+  const y = (await call("GET", "/api/year", { token: h, q: { y: "2027" } })).data.months[4];
+  assert.deepEqual([y.actual.daily, y.actual.special, y.count], [0, 0, 0]);
+  const rep = (await call("GET", "/api/report", { token: h, q: { m: "2027-05" } })).data.months.at(-1);
+  assert.equal(rep.spent.social, undefined);
+  // 立替 → 支出に直すと、生活費に入る
+  const id = out.data.expense.id;
+  assert.equal((await call("PUT", `/api/expenses/${id}`, { token: w, q: { m: "2027-05", t: "advance" }, body: { type: "expense", amount: 12000, categoryId: "social", subId: "飲み会", date: "2027-05-08" } })).status, 200);
+  m = (await call("GET", "/api/month", { token: w, q: { m: "2027-05" } })).data;
+  assert.equal(m.expenses.length, 1);
+  assert.equal(m.expenses[0].id, id);
+  assert.equal(m.expenses[0].type, undefined);
+  assert.equal(m.advances.length, 1);
+  // 支出 → 立替に戻す
+  await call("PUT", `/api/expenses/${id}`, { token: w, q: { m: "2027-05", t: "expense" }, body: { type: "advance", amount: 12000, categoryId: "social", subId: "飲み会", date: "2027-05-08" } });
+  m = (await call("GET", "/api/month", { token: w, q: { m: "2027-05" } })).data;
+  assert.equal(m.expenses.length, 0);
+  assert.equal(m.advances.length, 2);
+  for (const e of m.advances) assert.equal((await call("DELETE", `/api/expenses/${e.id}`, { token: w, q: { m: "2027-05", t: "advance" } })).status, 200);
+});
+
+test("収入: パパだけが入れられ、ママには見えない。年間の収入の実績に足し引きされる", async () => {
+  const w = await login("wife");
+  const h = await login("husband");
+  assert.equal((await call("POST", "/api/expenses", { token: w, body: { type: "income", amount: 300000, lineId: "salary", date: "2028-06-25" } })).status, 403);
+  const a = await call("POST", "/api/expenses", { token: h, body: { type: "income", amount: 300000, lineId: "salary", date: "2028-06-25" } });
+  assert.equal(a.status, 201);
+  assert.equal((await call("POST", "/api/expenses", { token: h, body: { type: "income", amount: 1, lineId: "nope", date: "2028-06-25" } })).status, 400);
+  const mw = (await call("GET", "/api/month", { token: w, q: { m: "2028-06" } })).data;
+  assert.equal(mw.incomes, undefined);
+  assert.equal(mw.incomeLines, undefined);
+  assert.equal(mw.expenses.length, 0);
+  const mh = (await call("GET", "/api/month", { token: h, q: { m: "2028-06" } })).data;
+  assert.equal(mh.incomes.length, 1);
+  assert.ok(mh.incomeLines.some((l) => l.id === "salary"));
+  const actual = async () => (await call("GET", "/api/income", { token: h, q: { y: "2028" } })).data.lines.find((l) => l.id === "salary").actual[5];
+  assert.equal(await actual(), 300000);
+  // ママは直せない・消せない
+  const id = a.data.expense.id;
+  assert.equal((await call("PUT", `/api/expenses/${id}`, { token: w, q: { m: "2028-06", t: "income" }, body: { amount: 1, lineId: "salary", date: "2028-06-25" } })).status, 403);
+  assert.equal((await call("DELETE", `/api/expenses/${id}`, { token: w, q: { m: "2028-06", t: "income" } })).status, 403);
+  // 直すと差額だけ、消すと未入力に戻る
+  await call("PUT", `/api/expenses/${id}`, { token: h, q: { m: "2028-06", t: "income" }, body: { type: "income", amount: 320000, lineId: "salary", date: "2028-06-25" } });
+  assert.equal(await actual(), 320000);
+  await call("DELETE", `/api/expenses/${id}`, { token: h, q: { m: "2028-06", t: "income" } });
+  assert.equal(await actual(), null);
+});
+
+test("取り込んだ明細を立替に直しても、取り込み直しで二重にならず、取り消しで消える", async () => {
+  const h = await login("husband");
+  const rec = { mfId: "adv-test-1", date: "2029-01-15", calc: true, transfer: false, content: "会食", amount: -8000, inst: "三井住友カード", major: "交際費", minor: "飲み会", memo: "" };
+  await call("POST", "/api/import", { token: h, body: { step: "apply", months: ["2029-01"], records: [rec] } });
+  const e = (await call("GET", "/api/month", { token: h, q: { m: "2029-01" } })).data.expenses[0];
+  assert.equal(e.src, "mf");
+  assert.equal((await call("PUT", `/api/expenses/${e.id}`, { token: h, q: { m: "2029-01" }, body: { type: "advance", amount: 8000, categoryId: "social", subId: "飲み会", date: "2029-02-01" } })).status, 400); // 別の月へは動かせない
+  await call("PUT", `/api/expenses/${e.id}`, { token: h, q: { m: "2029-01" }, body: { type: "advance", amount: 8000, categoryId: "social", subId: "飲み会", date: "2029-01-15" } });
+  const r = await call("POST", "/api/import", { token: h, body: { step: "apply", months: ["2029-01"], records: [rec] } });
+  assert.equal(r.data.months[0].added, 0);
+  let m = (await call("GET", "/api/month", { token: h, q: { m: "2029-01" } })).data;
+  assert.deepEqual([m.expenses.length, m.advances.length, m.advances[0].src], [0, 1, "mf"]);
+  await call("POST", "/api/import", { token: h, body: { step: "undo", months: ["2029-01"] } });
+  m = (await call("GET", "/api/month", { token: h, q: { m: "2029-01" } })).data;
+  assert.equal(m.advances.length, 0);
+});

@@ -116,6 +116,11 @@ export const KINDS = [
 ];
 export const isKind = (k) => KINDS.some((x) => x.id === k);
 
+// 立替の費目（MFの「特別な支出 > 立替払い」）。支出でも収入でもない（2026-12-02 サカイさん）。
+// 支出として入れても立替として保存し、以前に支出として入ったものも集計に入れない（区分 "advance" として扱う）
+export const ADVANCE_SUB = { categoryId: "special", subId: "立替払い" };
+export const isAdvanceSub = (cid, sid) => cid === ADVANCE_SUB.categoryId && sid === ADVANCE_SUB.subId;
+
 // 初期の区分（ここに無い費目は生活費）
 const DEFAULT_KINDS = {
   "transport/帰省": "special",
@@ -228,7 +233,7 @@ export function treeIndex(tree) {
       if (!c) return null;
       return (c.subs.find((s) => s.id === c.main) ?? c.subs.find((s) => s.kind === "living") ?? c.subs[0])?.id ?? null;
     },
-    kindOf: (cid, sid) => subOf(cid, sid)?.kind ?? "living",
+    kindOf: (cid, sid) => (isAdvanceSub(cid, sid) ? "advance" : subOf(cid, sid)?.kind ?? "living"),
     subName: (cid, sid) => subOf(cid, sid)?.name ?? sid ?? "",
     // 生活費の予算の行を持つ分類（生活費の費目が1つでもある分類）
     hasLiving: (c) => c.subs.some((s) => !s.deleted && s.kind === "living"),
@@ -287,6 +292,7 @@ export function splitByKind(expenses, ix) {
   const out = { living: {}, special: {}, invest: {}, livingTotal: 0, specialTotal: 0, investTotal: 0 };
   for (const e of expenses ?? []) {
     const kind = ix.kindOf(e.categoryId, e.subId);
+    if (kind === "advance") continue; // 立替は数えない
     if (kind === "living") out.living[e.categoryId] = (out.living[e.categoryId] ?? 0) + e.amount;
     else {
       const k = `${e.categoryId}/${e.subId ?? ""}`;

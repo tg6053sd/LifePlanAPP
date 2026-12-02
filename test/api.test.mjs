@@ -674,3 +674,29 @@ test("取り込んだ明細を立替に直しても、取り込み直しで二�
   m = (await call("GET", "/api/month", { token: h, q: { m: "2029-01" } })).data;
   assert.equal(m.advances.length, 0);
 });
+
+test("立替払いの費目は支出に入らない: 支出として入れても立替になり、以前の支出も月を開くと立替へ移る。取り込みの立替経費は収入に入れない", async () => {
+  const h = await login("husband");
+  const a = await call("POST", "/api/expenses", { token: h, body: { amount: 5000, categoryId: "special", subId: "立替払い", date: "2030-02-03" } });
+  assert.equal(a.data.type, "advance");
+  // 以前の形: 支出（EXP#）に立替払いが入っている
+  const { storeForTest } = await import("../src/server/index.mjs");
+  await storeForTest.putExpense("2030-02", { id: "old-adv", amount: 7000, categoryId: "special", subId: "立替払い", payment: "card", memo: "", date: "2030-02-04", by: "husband", createdAt: "2030-02-04T00:00:00.000Z" });
+  const y = (await call("GET", "/api/year", { token: h, q: { y: "2030" } })).data.months[1];
+  assert.deepEqual([y.actual.daily, y.actual.special], [0, 0]); // 開く前から集計には入らない
+  const m = (await call("GET", "/api/month", { token: h, q: { m: "2030-02" } })).data;
+  assert.equal(m.expenses.length, 0);
+  assert.deepEqual(m.advances.map((e) => e.amount).sort(), [5000, 7000]);
+  // 取り込み: 立替払い → 立て替えた、収入の立替経費 → 返ってきた（収入には入れない）
+  const recs = [
+    { mfId: "a1", date: "2030-03-10", calc: true, transfer: false, content: "会食", amount: -9000, inst: "三井住友カード", major: "特別な支出", minor: "立替払い", memo: "" },
+    { mfId: "a2", date: "2030-03-25", calc: true, transfer: false, content: "振込", amount: 9000, inst: "みずほ銀行", major: "収入", minor: "立替経費", memo: "" },
+  ];
+  const r = await call("POST", "/api/import", { token: h, body: { step: "apply", months: ["2030-03"], records: recs, income: true } });
+  assert.equal(r.data.income.length, 0);
+  const mar = (await call("GET", "/api/month", { token: h, q: { m: "2030-03" } })).data;
+  assert.equal(mar.expenses.length, 0);
+  assert.deepEqual(mar.advances.map((e) => e.dir).sort(), ["back", "out"]);
+  const again = await call("POST", "/api/import", { token: h, body: { step: "apply", months: ["2030-03"], records: recs, income: true } });
+  assert.equal(again.data.months[0].added, 0);
+});

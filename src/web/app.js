@@ -1,6 +1,6 @@
 // わが家の予算: 画面の処理（ビルド不要の素のJavaScript）
 import { guessCategory } from "/receipt-parse.mjs";
-import { PAYMENTS, KINDS, isPayment, paymentOf, treeIndex, splitByKind, budgetTotal } from "/categories.mjs";
+import { PAYMENTS, KINDS, isAdvanceSub, isPayment, paymentOf, treeIndex, splitByKind, budgetTotal } from "/categories.mjs";
 import { parseCsv, mfRecords } from "/mf-import.mjs";
 const $ = (sel, el = document) => el.querySelector(sel);
 const app = $("#app");
@@ -8,7 +8,7 @@ const yen = (n) => `${n < 0 ? "−" : ""}¥${Math.abs(Math.round(n)).toLocaleStr
 const man = (n) => `${(n / 10000).toLocaleString("ja-JP", { maximumFractionDigits: 1 })}万円`;
 // 年間の表用: 万円で小数1桁（例 52.3）
 const m1 = (n) => (n / 10000).toLocaleString("ja-JP", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-const kindName = (k) => KINDS.find((x) => x.id === k)?.name ?? "";
+const kindName = (k) => (k === "advance" ? "立替" : KINDS.find((x) => x.id === k)?.name ?? "");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const todayJst = () => new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
 
@@ -1330,6 +1330,8 @@ function openAdd(categoryId, subId, edit) {
   const pick = (id, sub) => {
     selected = id;
     selectedSub = ix.isSub(id, sub) ? sub : subFor(id);
+    // 「立替払い」を選んだら立替に切り替える（支出には入れない）
+    if (mode === "expense" && isAdvanceSub(selected, selectedSub)) return setMode("advance");
     renderQuick();
     update();
   };

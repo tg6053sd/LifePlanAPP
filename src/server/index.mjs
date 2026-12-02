@@ -4,7 +4,10 @@ import { readFileSync, readdirSync } from "node:fs";
 import { createStore, newId } from "./store.mjs";
 import { randomUUID } from "node:crypto";
 import { DEFAULT_CATEGORIES, DEFAULT_INCOME, MEMBERS } from "./defaults.mjs";
-import { checkPasscode, issueToken, verifyToken } from "./auth.mjs";
+import { checkPasscode, issueToken, verifyToken, cardKey, checkCardKey } from "./auth.mjs";
+import { parseCardMail } from "../web/card-mail.mjs";
+import { buildGmailScript } from "./gmail-script.mjs";
+import { createHash } from "node:crypto";
 import { shopKey, findDate, guessCategory } from "../web/receipt-parse.mjs";
 import { readReceiptImage } from "./ocr.mjs";
 import { isPayment, isKind, isAdvanceSub, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, pruneTree, upgradeKinds, KINDS_VERSION, treeIndex, normalizeBudget, splitByKind, budgetTotal } from "../web/categories.mjs";
@@ -71,6 +74,15 @@ async function route(event) {
       throw new HttpError(401, "合言葉が違います");
     }
     return json(200, { token: issueToken(member.id), member });
+  }
+
+  // カード利用通知メール（Gmail のスクリプトから。合言葉の代わりに鍵で確かめる）
+  if (method === "POST" && path === "/api/card-mail") {
+    if (!checkCardKey(event.headers?.["x-card-key"])) {
+      await new Promise((r) => setTimeout(r, 800));
+      throw new HttpError(401, "鍵が違います。設定画面からスクリプトを貼り直してください");
+    }
+    return json(200, await receiveCardMails(body));
   }
 
   const memberId = verifyToken((event.headers?.authorization ?? "").replace(/^Bearer /, ""));
@@ -228,7 +240,7 @@ async function route(event) {
     const month = entry.date.slice(0, 7);
     // 取り込んだ明細は、取り込み直したときに二重にならないよう、同じ月の中でだけ動かせる
     if (old.src === "mf" && month !== fromMonth) throw new HttpError(400, "取り込んだ明細は、同じ月の中でだけ日付を変えられます");
-    const { amount, categoryId, subId, payment, memo, date, dir, lineId, type: _t, ...keep } = old; // id・createdAt・by・src などは残す
+    const { amount, categoryId, subId, payment, memo, date, dir, lineId, type: _t, check: _c, ...keep } = old; // id・createdAt・by・src などは残す
     const saved = { ...keep, ...(type === "expense" ? {} : { type }), ...entry, updatedAt: new Date().toISOString(), updatedBy: me.id };
     if (type === "expense") await budgetFor(month);
     await store.deleteRecord(fromMonth, PREFIX[fromType], old);
@@ -280,6 +292,16 @@ async function route(event) {
     await store.deleteRecord(month, PREFIX[type], old);
     if (type === "income") await bumpIncome(old.date, old.lineId, -old.amount, me);
     return json(200, { ok: true });
+  }
+
+  // カード自動取り込みの設定（パパだけ）: Gmail に貼るスクリプトと、最近の受信のようす
+  if (method === "GET" && path === "/api/card-setup") {
+    if (!me.admin) throw new HttpError(403, "パパだけが使えます");
+    const host = event.headers?.host ?? "";
+    const url = `https://${host}/`;
+    const status = (await store.getDoc("CARD", "STATUS")) ?? null;
+    const by = MEMBERS[q.by] ? q.by : "husband";
+    return json(200, { status, script: buildGmailScript({ url, key: cardKey(), by }) });
   }
 
   if (method === "PUT" && path === "/api/budget") {
@@ -538,6 +560,71 @@ async function yearReport(year, me) {
 // ---------------- 取り込み（マネーフォワードの明細） ----------------
 const str = (v, n) => String(v ?? "").slice(0, n);
 
+// ---------------- カード利用通知メールの取り込み ----------------
+// メール1通ごとに読み取り、支出（支払方法=カード、src=card）として入れる。
+// 二重にしない: ① 一度読んだメール（id）は月ごとの SEEN に覚えて二度と入れない（消した明細も復活させない）
+//              ② 同じ日・同じ金額の支出がアプリで入力済みなら入れない（手で入れた分を優先）
+async function receiveCardMails(body) {
+  const mails = Array.isArray(body.mails) ? body.mails.slice(0, 60) : badRequest("mails がありません");
+  const by = MEMBERS[body.by] ? body.by : "husband";
+  const ix = treeIndex(await loadTree());
+  const rules = (await store.listRules()).map(migrateRule);
+  const catIds = ix.cats.filter((c) => c.subs.some((s) => s.kind !== "invest")).map((c) => c.id);
+  const fallback = ix.activeCat("other") ? "other" : catIds[0];
+  const result = { added: 0, already: 0, manual: 0, unread: 0, items: [] };
+  const seenDocs = new Map();
+  const seenOf = async (month) => {
+    if (!seenDocs.has(month)) seenDocs.set(month, { ids: new Set((await store.getDoc(`CARD#${month}`, "SEEN"))?.ids ?? []), dirty: false });
+    return seenDocs.get(month);
+  };
+  const unread = [];
+  for (const m of mails) {
+    const mailId = str(m?.id, 100);
+    if (!mailId) continue;
+    const list = parseCardMail({ subject: str(m.subject, 300), body: str(m.body, 20000) });
+    if (!list.length) {
+      result.unread++;
+      unread.push({ at: str(m.at, 30), subject: str(m.subject, 80) });
+      continue;
+    }
+    for (const [i, x] of list.entries()) {
+      const id = "card-" + createHash("sha256").update(`${mailId}#${i}`).digest("hex").slice(0, 16);
+      const month = x.date.slice(0, 7);
+      const seen = await seenOf(month);
+      if (seen.ids.has(id)) {
+        result.already++;
+        continue;
+      }
+      seen.ids.add(id);
+      seen.dirty = true;
+      const existing = await store.listExpenses(month);
+      if (existing.some((e) => e.src !== "card" && e.date === x.date && e.amount === x.amount)) {
+        result.manual++;
+        continue;
+      }
+      const g = guessCategory({ shop: x.shop, text: "" }, rules, catIds);
+      const categoryId = g && ix.activeCat(g.categoryId) ? g.categoryId : fallback;
+      const subId = g?.subId && ix.isSub(categoryId, g.subId) ? g.subId : !g && ix.isSub(categoryId, "雑費") ? "雑費" : ix.defaultSub(categoryId);
+      await budgetFor(month);
+      const e = { id, amount: x.amount, categoryId, subId, payment: "card", memo: x.shop, date: x.date, by, createdAt: new Date().toISOString(), src: "card", ...(g ? {} : { check: true }) };
+      if (isAdvanceSub(categoryId, subId)) await store.putRecord(month, PREFIX.advance, { ...e, type: "advance", dir: e.amount < 0 ? "back" : "out", amount: Math.abs(e.amount) });
+      else await store.putExpense(month, e);
+      result.added++;
+      result.items.push({ date: x.date, amount: x.amount, categoryId, subId });
+    }
+  }
+  for (const [month, s] of seenDocs) if (s.dirty) await store.putDoc(`CARD#${month}`, "SEEN", { ids: [...s.ids].slice(-3000) });
+  const prev = (await store.getDoc("CARD", "STATUS")) ?? {};
+  await store.putDoc("CARD", "STATUS", {
+    lastAt: new Date().toISOString(),
+    lastAdded: result.added,
+    lastAddedAt: result.added ? new Date().toISOString() : prev.lastAddedAt ?? null,
+    total: (prev.total ?? 0) + result.added,
+    unread: [...unread, ...(prev.unread ?? [])].slice(0, 5),
+  });
+  return result;
+}
+
 function importRecords(list) {
   if (!Array.isArray(list) || list.length > 6000) throw new HttpError(400, "明細が多すぎます（1回6000件まで）");
   return list.map((r) => {
@@ -582,7 +669,7 @@ async function runImport(body, me) {
       const items = byMonth.get(m) ?? [];
       // 立替に直した明細（ADV#）も取り込み済みとして数える
       const have = new Set([...(await store.listExpenses(m)), ...(await store.listRecords(m, PREFIX.advance))].map((e) => e.id));
-      const fresh = items.filter((e) => !have.has(e.id));
+      const fresh = dropCardDup(items.filter((e) => !have.has(e.id)), await store.listExpenses(m));
       await store.putExpenses(m, fresh.filter((e) => e.type !== "advance"));
       for (const e of fresh.filter((e) => e.type === "advance")) await store.putRecord(m, PREFIX.advance, e);
       out.push({ month: m, added: fresh.length, skipped: items.length - fresh.length });
@@ -597,7 +684,7 @@ async function runImport(body, me) {
     const items = byMonth.get(m) ?? [];
     const existing = await store.listExpenses(m);
     const have = new Set([...existing, ...(await store.listRecords(m, PREFIX.advance))].map((e) => e.id));
-    const app = existing.filter((e) => e.src !== "mf");
+    const app = existing.filter((e) => e.src !== "mf" && e.src !== "card");
     const k = splitByKind(items, ix);
     rows.push({
       month: m,
@@ -607,6 +694,7 @@ async function runImport(body, me) {
       special: k.specialTotal,
       invest: k.investTotal,
       already: items.filter((e) => have.has(e.id)).length,
+      card: items.length - dropCardDup(items, existing).length,
       appCount: app.length,
       appAmount: app.reduce((a, e) => a + e.amount, 0),
     });
@@ -643,6 +731,18 @@ async function runImport(body, me) {
     skipped: plan.skipped,
     unknown: plan.unknown,
   };
+}
+
+// カード利用通知で自動で入った支出（src=card）と同じ日・同じ金額の明細は取り込まない（1件の通知につき1件だけ）
+function dropCardDup(items, existing) {
+  const left = existing.filter((e) => e.src === "card");
+  return items.filter((e) => {
+    if (e.type === "advance") return true;
+    const i = left.findIndex((c) => c.date === e.date && c.amount === e.amount);
+    if (i < 0) return true;
+    left.splice(i, 1);
+    return false;
+  });
 }
 
 // 収入の行: MF の中項目に合う行（給与・賞与・家賃収入）→ 無ければ「その他の収入」→ 最後の行

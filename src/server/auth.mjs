@@ -34,3 +34,16 @@ export function verifyToken(token) {
     return null;
   }
 }
+
+// カード利用通知メールを送ってくる Gmail のスクリプト用の鍵。合言葉から作るので、合言葉を変えると鍵も変わる
+export function cardKey() {
+  if (!passcode()) return "";
+  return createHmac("sha256", key()).update("card-mail-v1").digest("base64url").slice(0, 32);
+}
+
+export function checkCardKey(input) {
+  const want = cardKey();
+  const a = createHash("sha256").update(String(input ?? "")).digest();
+  const b = createHash("sha256").update(want).digest();
+  return want.length > 0 && timingSafeEqual(a, b);
+}

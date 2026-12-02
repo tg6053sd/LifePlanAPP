@@ -422,3 +422,4 @@ select { border: 1.5px solid var(--line); background: var(--card); border-radius
 .exp.income .amt { color: var(--income); }
 .list-note { font-size: 13px; margin: -4px 0 6px; }
 .list-hint { font-size: 12px; margin: 0 0 4px; }
+.kind-badge.check { background: var(--warn-soft); color: var(--warn); }

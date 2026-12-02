@@ -327,12 +327,13 @@ function listHtml(d) {
         cls = "advance";
       } else {
         if (kind !== "living") title += `<span class="kind-badge ${kind}">${kindName(kind)}</span>`;
+        if (e.check) title += `<span class="kind-badge check">費目を確認</span>`;
         amt = yen(e.amount);
       }
     }
     return `<div class="exp ${cls}" data-edit="${e.type}:${esc(e.id)}" role="button" tabindex="0" aria-label="直す">
       <span class="ic">${ic}</span>
-      <div class="t"><div>${title}${who}</div><div>${pay && e.type !== "income" ? `<span class="pay-badge">${pay.icon}${esc(pay.name)}</span>` : ""}${esc(e.memo) || "&nbsp;"}</div></div>
+      <div class="t"><div>${title}${who}</div><div>${e.src === "card" ? `<span class="pay-badge" title="利用通知メールから自動で記録">💳自動</span>` : pay && e.type !== "income" ? `<span class="pay-badge">${pay.icon}${esc(pay.name)}</span>` : ""}${esc(e.memo) || "&nbsp;"}</div></div>
       <span class="amt num">${amt}</span>
       <button class="del" data-del="${e.type}:${esc(e.id)}" aria-label="削除">✕</button>
     </div>`;
@@ -882,7 +883,7 @@ function importForm() {
   const skipped = c ? Object.entries(c.skipped) : [];
   const incomeByMonth = new Map();
   for (const x of c?.income ?? []) (incomeByMonth.get(x.month) ?? incomeByMonth.set(x.month, []).get(x.month)).push(x);
-  return `
+  return `${cardAutoHtml()}
     <section class="card">
       <h2>マネーフォワードの明細を取り込む</h2>
       <p class="muted note">マネーフォワードの「入出金明細」のCSV（家計簿Excelの月別シートと同じ列）を選ぶと、まず<b>下見</b>だけします。分類・費目は名前で合わせ、取り込むのは選んだ月だけです。同じ明細は何度取り込んでも二重になりません。取り込んだ分は月ごとに取り消せます（アプリで入力した支出には触りません）。</p>
@@ -900,7 +901,8 @@ function importForm() {
         ${c.months
           .map((m) => {
             const left = m.count - m.already;
-            const st = m.count && !left ? "取り込み済み" : m.already ? `${m.already}件は取り込み済み` : m.appCount ? `⚠️ アプリで入力済み${m.appCount}件` : m.count ? "" : "収入だけ";
+            const st0 = m.count && !left ? "取り込み済み" : m.already ? `${m.already}件は取り込み済み` : m.appCount ? `⚠️ アプリで入力済み${m.appCount}件` : m.count ? "" : "収入だけ";
+            const st = [st0, m.card ? `💳 カード通知で入力済みの${m.card}件は入れません` : ""].filter(Boolean).join("・");
             return `<input type="checkbox" data-impm="${m.month}" ${imp.months.has(m.month) ? "checked" : ""} aria-label="${ym(m.month)}を取り込む">
           <span>${ym(m.month)}</span><span class="num">${m.count}</span><span class="num">${yen(m.amount)}</span><span class="muted imp-state">${st}</span>`;
           })
@@ -929,6 +931,75 @@ function importForm() {
         : ""
     }
     ${imp.done.length ? `<section class="card"><h2>結果</h2>${imp.done.map((t) => `<p class="note">${esc(t)}</p>`).join("")}</section>` : ""}`;
+}
+
+// ---------------- カード利用の自動反映（三井住友カードの利用通知メール → Gmail のスクリプト → アプリ） ----------------
+const cardAuto = { setup: null, loading: false, by: "husband", copied: "" };
+
+function loadCardSetup() {
+  if (cardAuto.loading) return;
+  cardAuto.loading = true;
+  api(`/api/card-setup?by=${cardAuto.by}`)
+    .then((r) => (cardAuto.setup = r))
+    .catch((e) => toast(e.message, true))
+    .finally(() => {
+      cardAuto.loading = false;
+      if (state.setView === "import") render();
+    });
+}
+
+function cardAutoHtml() {
+  if (!cardAuto.setup) {
+    loadCardSetup();
+    return `<section class="card"><h2>💳 カード利用の自動反映</h2><p class="empty">読み込み中…</p></section>`;
+  }
+  const st = cardAuto.setup.status;
+  const when = (iso) => (iso ? new Date(iso).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "");
+  const stLine = st?.lastAt
+    ? `✅ 最後に受け取った: ${when(st.lastAt)}（これまでに${st.total ?? 0}件を自動で記録${st.lastAddedAt ? `・最後に記録 ${when(st.lastAddedAt)}` : ""}）`
+    : "まだメールを受け取っていません。";
+  const unread = st?.unread?.length
+    ? `<div class="imp-warn"><b>読み取れなかったメール</b>${st.unread.map((u) => `<div>${esc(when(u.at))} ${esc(u.subject)}</div>`).join("")}<small>形が違うメールです。1通を転送して見せてもらえれば対応します。</small></div>`
+    : "";
+  return `
+    <section class="card">
+      <h2>💳 カード利用の自動反映</h2>
+      <p class="muted note">三井住友カードの「ご利用のお知らせ」メールが届く Gmail で、下のスクリプトを1回設定すると、10分おきにメールを読み、支払方法「カード」の支出として記録します。費目はお店の名前から選び、分からないときは「その他」に入れて <b>費目を確認</b> の印を付けます（直すと次から同じお店はその費目になります）。同じ日・同じ金額をアプリで入力済みなら記録しません。</p>
+      <p class="note">${stLine}</p>
+      ${unread}
+      <div class="seg" role="radiogroup" aria-label="誰のGmail">${[["husband", "パパのGmail"], ["wife", "ママのGmail"]].map(([id, label]) => `<button role="radio" data-cardby="${id}" aria-checked="${cardAuto.by === id}" aria-selected="${cardAuto.by === id}">${label}</button>`).join("")}</div>
+      <button class="primary" id="card-copy">📋 スクリプトをコピー</button>
+      ${cardAuto.copied ? `<p class="note">${esc(cardAuto.copied)}</p>` : ""}
+      <details class="sp-item" ${dk("card:how")}><summary><span class="nm">設定のしかた（PCで5分）</span></summary>
+        <ol class="note">
+          <li>通知メールが届く Google アカウントで <b>script.google.com</b> を開き「新しいプロジェクト」</li>
+          <li>中身を全部消して、コピーしたスクリプトを貼り付けて 💾 保存</li>
+          <li>上の関数の選び欄で <b>setup</b> を選んで ▶実行。「承認が必要」→ アカウントを選ぶ →「詳細」→「（安全ではないページ）に移動」→「許可」</li>
+          <li>この画面の「最後に受け取った」が出れば完了です</li>
+        </ol>
+        <p class="muted note">Gmail 以外のアドレスに届いている場合は、そのメールから Gmail へ自動転送してください。合言葉を変えたときは、スクリプトを貼り直します。</p>
+      </details>
+    </section>`;
+}
+
+function bindCardAuto() {
+  app.querySelectorAll("[data-cardby]").forEach((b) =>
+    b.addEventListener("click", () => {
+      cardAuto.by = b.dataset.cardby;
+      cardAuto.setup = null;
+      cardAuto.copied = "";
+      render();
+    })
+  );
+  $("#card-copy")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(cardAuto.setup.script);
+      cardAuto.copied = "コピーしました。script.google.com に貼り付けてください。";
+    } catch {
+      cardAuto.copied = "コピーできませんでした。PCのブラウザで開き直してください。";
+    }
+    render();
+  });
 }
 
 // CSVを読む（UTF-8 でなければ、MFのCSVの Shift_JIS として読む）
@@ -1004,6 +1075,7 @@ function bindImport() {
   );
   $("#imp-apply")?.addEventListener("click", () => importRun("apply"));
   $("#imp-undo")?.addEventListener("click", () => importRun("undo"));
+  bindCardAuto();
 }
 
 // 設定画面の入力・ボタン
@@ -1242,6 +1314,7 @@ function openAdd(categoryId, subId, edit) {
         .map((k) => `<button type="button" data-key="${k}" ${k === "⌫" ? 'aria-label="1文字消す"' : ""}>${k}</button>`)
         .join("")}</div>
       <button class="primary save-big" id="save" disabled>記録する</button>
+      ${rec?.src === "card" ? `<p class="muted" style="font-size:12px;margin:0;text-align:center">カードの利用通知メールから自動で記録した支出です</p>` : ""}
       ${rec?.src === "mf" ? `<p class="muted" style="font-size:12px;margin:0;text-align:center">マネーフォワードから取り込んだ明細です（日付は同じ月の中でだけ変えられます）</p>` : ""}
     </div>`;
   document.body.append(bg);

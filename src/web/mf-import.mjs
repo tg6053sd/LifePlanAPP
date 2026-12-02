@@ -1,3 +1,4 @@
+import { ADVANCE_SUB } from "./categories.mjs";
 // マネーフォワード（MF）の家計簿の明細CSV（家計簿Excelの月別シート「01」〜「12」も同じ列）を、
 // アプリの支出・収入の実績に変える。画面（ブラウザ）とサーバー（Node）の両方から使うので、DOM には触らない。
 //
@@ -7,6 +8,7 @@
 //   - 支出の id と並び順の日時を MF の ID から決める（同じ明細は何度取り込んでも同じキー → 二重にならない）
 //   - すでにある支出（同じ id）は上書きしない
 //   - 取り込んだ支出には src: "mf" を付ける（取り消しはこれだけを消す。アプリで入力した支出には触らない）
+//   - 立替（「特別な支出 > 立替払い」と「収入 > 立替経費」）は支出にも収入にも入れず、立替（type: "advance"）として入れる
 
 // MF の収入の中項目 → アプリの収入の行（id）。ここに無いものは「その他の収入」
 const INCOME_LINE = { 給与: "salary", ボーナス: "bonus", 賞与: "bonus", 不動産所得: "rent" };
@@ -124,6 +126,28 @@ export function planImport(records, ix) {
     }
     if (r.amount === 0) continue;
     const month = r.date.slice(0, 7);
+    const memo0 = [r.content, r.memo].filter(Boolean).join(" ").slice(0, 100);
+    // 立替: 立て替えた（支出側）・返ってきた（会社などからの精算の入金）
+    if ((r.major === "収入" && r.minor === "立替経費") || (r.major === "特別な支出" && r.minor === "立替払い")) {
+      expenses.push({
+        month,
+        item: {
+          id: importId(r.mfId),
+          type: "advance",
+          dir: r.amount > 0 ? "back" : "out", // MF は入金がプラス
+          amount: Math.abs(r.amount),
+          categoryId: ADVANCE_SUB.categoryId,
+          subId: ADVANCE_SUB.subId,
+          payment: paymentFromInst(r.inst),
+          memo: memo0,
+          date: r.date,
+          by: "husband",
+          createdAt: `${r.date}T00:00:00.000Z`,
+          src: "mf",
+        },
+      });
+      continue;
+    }
     if (r.major === "収入") {
       income.push({ month, line: incomeLineFor(r.minor), minor: r.minor, amount: r.amount });
       continue;

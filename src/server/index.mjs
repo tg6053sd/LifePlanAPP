@@ -7,7 +7,7 @@ import { DEFAULT_CATEGORIES, DEFAULT_INCOME, MEMBERS } from "./defaults.mjs";
 import { checkPasscode, issueToken, verifyToken } from "./auth.mjs";
 import { shopKey, findDate, guessCategory } from "../web/receipt-parse.mjs";
 import { readReceiptImage } from "./ocr.mjs";
-import { isPayment, isKind, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, pruneTree, upgradeKinds, KINDS_VERSION, treeIndex, normalizeBudget, splitByKind, budgetTotal } from "../web/categories.mjs";
+import { isPayment, isKind, isAdvanceSub, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, pruneTree, upgradeKinds, KINDS_VERSION, treeIndex, normalizeBudget, splitByKind, budgetTotal } from "../web/categories.mjs";
 import { planImport } from "../web/mf-import.mjs";
 
 // AIでのレシート読み取りは月にこの回数まで（1回 約2.5円 → 120回で約300円）
@@ -81,6 +81,7 @@ async function route(event) {
     const month = monthParam(q.m);
     const [raw, tree] = await Promise.all([budgetFor(month), loadTree()]); // 古い形の月なら、ここで予算と支出を新しい形に直す
     const ix = treeIndex(tree);
+    await moveAdvanceExpenses(month);
     const [expenses, rules, special, advances, incomes, income] = await Promise.all([
       store.listExpenses(month),
       store.listRules(),
@@ -196,8 +197,9 @@ async function route(event) {
 
   // 記録の追加。type: expense（支出・既定）/ advance（立替）/ income（収入・パパだけ）
   if (method === "POST" && path === "/api/expenses") {
-    const type = entryType(body.type);
+    let type = entryType(body.type);
     const entry = await validateEntry(type, body, me);
+    if (type === "expense" && isAdvanceSub(entry.categoryId, entry.subId)) (type = "advance"), (entry.dir = "out"); // 立替払いの費目は立替として残す
     const month = entry.date.slice(0, 7);
     let saved;
     if (type === "expense") {
@@ -217,11 +219,12 @@ async function route(event) {
   if (method === "PUT" && put) {
     const fromMonth = monthParam(q.m);
     const fromType = entryType(q.t);
-    const type = entryType(body.type ?? fromType);
+    let type = entryType(body.type ?? fromType);
     if ((fromType === "income" || type === "income") && !me.admin) throw new HttpError(403, "収入はパパだけが扱えます");
     const old = (await store.listRecords(fromMonth, PREFIX[fromType])).find((x) => x.id === put[1]);
     if (!old) throw new HttpError(404, "見つかりません。画面を開き直してください");
     const entry = await validateEntry(type, body, me);
+    if (type === "expense" && isAdvanceSub(entry.categoryId, entry.subId)) (type = "advance"), (entry.dir = "out");
     const month = entry.date.slice(0, 7);
     // 取り込んだ明細は、取り込み直したときに二重にならないよう、同じ月の中でだけ動かせる
     if (old.src === "mf" && month !== fromMonth) throw new HttpError(400, "取り込んだ明細は、同じ月の中でだけ日付を変えられます");
@@ -362,6 +365,15 @@ async function learn(type, entry, shop, me) {
 }
 
 // 収入を1件入れた・直した・消したときに、その月の収入の実績（年間の表）に足し引きする。0以下になったら未入力に戻す
+// 以前に支出として入った「立替払い」を立替に移す（月を開いたとき。id・作成日時・取り込みの印はそのまま）
+async function moveAdvanceExpenses(month) {
+  for (const e of await store.listExpenses(month)) {
+    if (!isAdvanceSub(e.categoryId, e.subId)) continue;
+    await store.deleteRecord(month, PREFIX.expense, e);
+    await store.putRecord(month, PREFIX.advance, { ...e, type: "advance", dir: e.amount < 0 ? "back" : "out", amount: Math.abs(e.amount) });
+  }
+}
+
 async function bumpIncome(date, lineId, delta, me) {
   const y = date.slice(0, 4);
   const mi = Number(date.slice(5, 7)) - 1;
@@ -571,7 +583,8 @@ async function runImport(body, me) {
       // 立替に直した明細（ADV#）も取り込み済みとして数える
       const have = new Set([...(await store.listExpenses(m)), ...(await store.listRecords(m, PREFIX.advance))].map((e) => e.id));
       const fresh = items.filter((e) => !have.has(e.id));
-      await store.putExpenses(m, fresh);
+      await store.putExpenses(m, fresh.filter((e) => e.type !== "advance"));
+      for (const e of fresh.filter((e) => e.type === "advance")) await store.putRecord(m, PREFIX.advance, e);
       out.push({ month: m, added: fresh.length, skipped: items.length - fresh.length });
     }
     const income = body.income ? await applyIncome(plan.income.filter((x) => months.includes(x.month)), me) : [];

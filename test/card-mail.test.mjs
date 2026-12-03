@@ -58,67 +58,106 @@ test("鍵が無い・違うと受け取らない", async () => {
   assert.equal((await call("POST", "/api/card-mail", { body: { mails: [] } })).status, 401);
 });
 
-test("メールから支出を記録し、同じメールは二度入れない（消しても復活しない）", async () => {
+const review = async (t) => (await call("GET", "/api/card-review", { token: t })).data;
+const decide = (t, items) => call("POST", "/api/card-review", { token: t, body: { items } });
+
+test("メールはすぐ支出にせず確認待ちに入れる。同じメールは二度入れない", async () => {
   const r = await send([{ id: "m1", subject: "ご利用のお知らせ", body: mailNow("2031/03/01", "セブンイレブン", "450") }]);
   assert.equal(r.status, 200);
-  assert.equal(r.data.added, 1);
-  const t = await login("husband");
-  let m = await call("GET", "/api/month", { token: t, q: { m: "2031-03" } });
-  const e = m.data.expenses[0];
-  assert.equal(e.src, "card");
-  assert.equal(e.payment, "card");
-  assert.equal(e.memo, "セブンイレブン");
-  assert.equal(e.amount, 450);
-  assert.equal(e.by, "husband");
-  assert.notEqual(e.categoryId, "other"); // よくある店は費目が決まる
-
-  assert.equal((await send([{ id: "m1", subject: "ご利用のお知らせ", body: mailNow("2031/03/01", "セブンイレブン", "450") }])).data.already, 1);
-  await call("DELETE", `/api/expenses/${e.id}`, { token: t, q: { m: "2031-03" } });
-  assert.equal((await send([{ id: "m1", subject: "x", body: mailNow("2031/03/01", "セブンイレブン", "450") }])).data.added, 0);
-  m = await call("GET", "/api/month", { token: t, q: { m: "2031-03" } });
+  assert.equal(r.data.queued, 1);
+  assert.equal((await send([{ id: "m1", subject: "x", body: mailNow("2031/03/01", "セブンイレブン", "450") }])).data.already, 1);
+  const p = await login("husband");
+  const m = await call("GET", "/api/month", { token: p, q: { m: "2031-03" } });
   assert.equal(m.data.expenses.length, 0);
+  assert.equal(m.data.cardPending, 1);
+  const rv = await review(p);
+  assert.equal(rv.pending.length, 1);
+  assert.equal(rv.pending[0].match, "none");
+  assert.notEqual(rv.pending[0].categoryId, "other"); // よくある店は費目の案がある
+  // 登録 → 支出（カード・src=card）になり、確認待ちから消える。戻すと支出も消える
+  const id = rv.pending[0].id;
+  const ap = await decide(p, [{ id, action: "add" }]);
+  assert.equal(ap.data.added, 1);
+  assert.equal(ap.data.pending.length, 0);
+  let e = (await call("GET", "/api/month", { token: p, q: { m: "2031-03" } })).data.expenses;
+  assert.equal(e.length, 1);
+  assert.equal(e[0].src, "card");
+  assert.equal(e[0].payment, "card");
+  assert.equal(e[0].memo, "セブンイレブン");
+  const un = await decide(p, [{ id, action: "undo" }]);
+  assert.equal(un.data.pending.length, 1);
+  e = (await call("GET", "/api/month", { token: p, q: { m: "2031-03" } })).data.expenses;
+  assert.equal(e.length, 0);
 });
 
-test("分からない店は「その他」に印つきで入れ、直すと印が消えて次から覚えた費目になる", async () => {
-  await send([{ id: "m2", subject: "x", body: mailNow("2031/04/02", "ナゾノミセ", "2,000") }], "wife");
-  const t = await login("husband");
-  let m = await call("GET", "/api/month", { token: t, q: { m: "2031-04" } });
-  const e = m.data.expenses[0];
-  assert.equal(e.categoryId, "other");
-  assert.equal(e.check, true);
-  assert.equal(e.by, "wife");
-  const put = await call("PUT", `/api/expenses/${e.id}`, { token: t, q: { m: "2031-04", t: "expense" }, body: { amount: 2000, categoryId: "hobby", subId: "ゴルフ", payment: "card", memo: "ナゾノミセ", date: "2031-04-02" } });
-  assert.equal(put.status, 200);
-  assert.equal(put.data.expense.check, undefined);
-  assert.equal(put.data.expense.src, "card");
-  await send([{ id: "m3", subject: "x", body: mailNow("2031/04/09", "ナゾノミセ", "3,000") }]);
-  m = await call("GET", "/api/month", { token: t, q: { m: "2031-04" } });
-  const next = m.data.expenses.find((x) => x.amount === 3000);
+test("ママには確認待ちが見えず、確認画面も使えない", async () => {
+  const w = await login("wife");
+  const m = await call("GET", "/api/month", { token: w, q: { m: "2031-03" } });
+  assert.equal(m.data.cardPending, undefined);
+  assert.equal((await call("GET", "/api/card-review", { token: w })).status, 403);
+  assert.equal((await call("POST", "/api/card-review", { token: w, body: { items: [] } })).status, 403);
+  assert.equal((await call("GET", "/api/card-setup", { token: w })).status, 403);
+});
+
+test("自動の突合: 同じ日・同じ金額は「同じ」、3日以内は「似た」、1件の入力は1件にだけ当てる", async () => {
+  const w = await login("wife");
+  const p = await login("husband");
+  const mama = await call("POST", "/api/expenses", { token: w, body: { amount: 980, categoryId: "food", memo: "スーパー", date: "2031-05-03" } });
+  await call("POST", "/api/expenses", { token: w, body: { amount: 1500, categoryId: "food", date: "2031-05-08" } });
+  await send([
+    { id: "s1", subject: "x", body: mailNow("2031/05/03", "テストスーパー", "980") },
+    { id: "s2", subject: "x", body: mailNow("2031/05/03", "テストスーパー", "980") }, // 2回目の同じ金額（入力は1件だけ）
+    { id: "s3", subject: "x", body: mailNow("2031/05/06", "テスト食堂", "1,500") },
+    { id: "s4", subject: "x", body: mailNow("2031/05/20", "ナゾノミセ", "2,000") },
+  ]);
+  const rv = await review(p);
+  const by = (shop, amount) => rv.pending.filter((c) => c.shop === shop && c.amount === amount);
+  const sup = by("テストスーパー", 980).map((c) => c.match).sort();
+  assert.deepEqual(sup, ["none", "same"]);
+  assert.equal(by("テストスーパー", 980).find((c) => c.match === "same").target.id, mama.data.expense.id);
+  assert.equal(by("テスト食堂", 1500)[0].match, "near");
+  const nazo = by("ナゾノミセ", 2000)[0];
+  assert.equal(nazo.match, "none");
+  assert.equal(nazo.guessed, false);
+
+  // 同じ明細は登録しない（ママの入力の支払方法が空ならカードにする）。新しい明細は費目を選んで登録 → お店を覚える
+  const same = by("テストスーパー", 980).find((c) => c.match === "same");
+  const items = rv.pending.filter((c) => c.date.startsWith("2031-05")).map((c) =>
+    c === nazo ? { id: c.id, action: "add", categoryId: "hobby", subId: "ゴルフ" } : { id: c.id, action: c.match === "none" ? "add" : "skip", targetId: c.target?.id }
+  );
+  const ap = await decide(p, items);
+  assert.equal(ap.data.added, 2);
+  assert.equal(ap.data.skipped, 2);
+  const ex = (await call("GET", "/api/month", { token: p, q: { m: "2031-05" } })).data.expenses;
+  assert.equal(ex.length, 4); // ママ2件 + 登録2件
+  assert.equal(ex.find((e) => e.id === mama.data.expense.id).payment, "card");
+  assert.equal(ex.find((e) => e.memo === "ナゾノミセ").categoryId, "hobby");
+  // 戻すと支払方法も元に戻る
+  await decide(p, [{ id: same.id, action: "undo" }]);
+  const ex2 = (await call("GET", "/api/month", { token: p, q: { m: "2031-05" } })).data.expenses;
+  assert.equal(ex2.find((e) => e.id === mama.data.expense.id).payment, null);
+  // 次の同じお店は覚えた費目が案になる
+  await send([{ id: "s5", subject: "x", body: mailNow("2031/05/25", "ナゾノミセ", "3,000") }]);
+  const next = (await review(p)).pending.find((c) => c.amount === 3000);
   assert.equal(next.categoryId, "hobby");
   assert.equal(next.subId, "ゴルフ");
 });
 
-test("同じ日・同じ金額をアプリで入力済みなら入れない。読めないメールは設定画面に出す", async () => {
-  const t = await login("wife");
-  await call("POST", "/api/expenses", { token: t, body: { amount: 980, categoryId: "food", date: "2031-05-03" } });
-  const r = await send([
-    { id: "m4", subject: "x", body: mailNow("2031/05/03", "テストスーパー", "980") },
-    { id: "m5", at: "2031-05-03T01:00:00.000Z", subject: "ご利用のお知らせ（形が違う）", body: "読めない本文" },
-  ]);
-  assert.equal(r.data.manual, 1);
-  assert.equal(r.data.unread, 1);
+test("読めないメールは設定画面に件名を出す。スクリプトに鍵とURLが入る", async () => {
+  await send([{ id: "u1", at: "2031-05-03T01:00:00.000Z", subject: "ご利用のお知らせ（形が違う）", body: "読めない本文" }]);
   const p = await login("husband");
   const s = await call("GET", "/api/card-setup", { token: p });
   assert.equal(s.status, 200);
   assert.equal(s.data.status.unread[0].subject, "ご利用のお知らせ（形が違う）");
   assert.ok(s.data.script.includes(cardKey()));
   assert.ok(s.data.script.includes("https://example.lambda-url.ap-northeast-1.on.aws/"));
-  assert.equal((await call("GET", "/api/card-setup", { token: t })).status, 403);
 });
 
-test("マネーフォワードの取り込みは、カード通知で入った同じ日・同じ金額の明細を入れない", async () => {
+test("マネーフォワードの取り込みは、カード明細で登録した同じ日・同じ金額の明細を入れない", async () => {
   await send([{ id: "m6", subject: "x", body: mailNow("2031/06/10", "セブンイレブン", "700") }]);
   const p = await login("husband");
+  const c = (await review(p)).pending.find((x) => x.date === "2031-06-10");
+  await decide(p, [{ id: c.id, action: "add" }]);
   const rec = (mfId, amount, date = "2031-06-10") => ({ mfId, date, calc: true, transfer: false, content: "セブンイレブン", amount: -amount, inst: "三井住友カード", major: "食費", minor: "食料品", memo: "" });
   const records = [rec("a1", 700), rec("a2", 700), rec("a3", 1200)];
   const chk = await call("POST", "/api/import", { token: p, body: { step: "check", records } });

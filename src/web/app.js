@@ -190,6 +190,12 @@ function render() {
   $('[data-act="prev"]').addEventListener("click", () => shiftMonth(-1));
   $('[data-act="next"]').addEventListener("click", () => shiftMonth(1));
   $('[data-act="add"]')?.addEventListener("click", () => openAdd());
+  $('[data-act="card-review"]')?.addEventListener("click", () => {
+    state.tab = "settings";
+    state.draft = null;
+    scrollTo(0, 0);
+    openSettings("card");
+  });
   app.querySelectorAll("[data-cat]").forEach((b) => b.addEventListener("click", () => openAdd(b.dataset.cat, b.dataset.sub)));
   app.querySelectorAll("[data-del]").forEach((b) =>
     b.addEventListener("click", (ev) => {
@@ -244,6 +250,7 @@ function homeHtml(d) {
       <div class="bar ${lvl}"><span style="width:${pct}%"></span></div>
       ${left > 0 ? `<div class="pace">あと${left}日。1日あたり <strong class="num">${yen(perDay)}</strong> まで使えます</div>` : ""}
     </section>
+    ${d.cardPending ? `<button class="alert card-pending" data-act="card-review">💳 カード明細が${d.cardPending}件 確認待ちです（同じ明細の入力がないか自動で調べました）›</button>` : ""}
     ${over.length ? `<div class="alert over">⚠️ 予算オーバー: ${over.map((c) => `${esc(c.name)}（${yen(-c.rest)}超え）`).join("、")}</div>` : ""}
     ${warn.length ? `<div class="alert warn">もうすぐ予算: ${warn.map((c) => `${esc(c.name)}（残り${yen(c.rest)}）`).join("、")}</div>` : ""}
     <section class="card">
@@ -327,7 +334,6 @@ function listHtml(d) {
         cls = "advance";
       } else {
         if (kind !== "living") title += `<span class="kind-badge ${kind}">${kindName(kind)}</span>`;
-        if (e.check) title += `<span class="kind-badge check">費目を確認</span>`;
         amt = yen(e.amount);
       }
     }
@@ -694,10 +700,11 @@ function yearHtml(d) {
 // 月の予算・臨時費（年間予算を月別に）・収入（パパだけ）・分類と費目（パパだけ）。
 // 編集中の内容は state.draft に持ち、「保存」を押すまでサーバーには送らない
 function settingViews(d) {
-  return [["budget", "月の予算"], ["special", "臨時費"], ...(d.me.admin ? [["income", "収入"], ["tree", "分類・費目"], ["import", "取り込み"]] : [])];
+  return [["budget", "月の予算"], ["special", "臨時費"], ...(d.me.admin ? [["income", "収入"], ["tree", "分類・費目"], ["card", `カード明細${d.cardPending ? `(${d.cardPending})` : ""}`], ["import", "取り込み"]] : [])];
 }
 
 function openSettings(view) {
+  if (view === "card") cardRev.data = null; // 開くたびに突合し直す
   state.setView = view;
   render();
 }
@@ -711,6 +718,7 @@ function ensureDraft(d) {
   const view = state.setView;
   const key = draftKey(view);
   if (state.draft?.key === key) return true;
+  if (view === "card") return true; // カード明細は cardRev を使う
   if (view === "import") return true; // 取り込みは state.imp を使う（月を変えても選んだファイルは残す）
   if (view === "budget") state.draft = { key, data: structuredClone(d.budget.categories) };
   else if (view === "special") state.draft = { key, data: { plan: structuredClone(d.special.plan), notes: structuredClone(d.special.notes ?? {}) } };
@@ -742,7 +750,7 @@ function settingsHtml(d) {
   const ready = ensureDraft(d);
   const body = !ready
     ? `<section class="card"><p class="empty">読み込み中…</p></section>`
-    : { budget: budgetForm, special: specialForm, income: incomeForm, tree: treeForm, import: importForm }[state.setView](d);
+    : { budget: budgetForm, special: specialForm, income: incomeForm, tree: treeForm, card: cardReviewForm, import: importForm }[state.setView](d);
   return `${seg}${body}<button class="ghost" id="logout">ログアウト</button>`;
 }
 
@@ -883,7 +891,7 @@ function importForm() {
   const skipped = c ? Object.entries(c.skipped) : [];
   const incomeByMonth = new Map();
   for (const x of c?.income ?? []) (incomeByMonth.get(x.month) ?? incomeByMonth.set(x.month, []).get(x.month)).push(x);
-  return `${cardAutoHtml()}
+  return `
     <section class="card">
       <h2>マネーフォワードの明細を取り込む</h2>
       <p class="muted note">マネーフォワードの「入出金明細」のCSV（家計簿Excelの月別シートと同じ列）を選ぶと、まず<b>下見</b>だけします。分類・費目は名前で合わせ、取り込むのは選んだ月だけです。同じ明細は何度取り込んでも二重になりません。取り込んだ分は月ごとに取り消せます（アプリで入力した支出には触りません）。</p>
@@ -944,7 +952,7 @@ function loadCardSetup() {
     .catch((e) => toast(e.message, true))
     .finally(() => {
       cardAuto.loading = false;
-      if (state.setView === "import") render();
+      if (state.setView === "card") render();
     });
 }
 
@@ -956,15 +964,15 @@ function cardAutoHtml() {
   const st = cardAuto.setup.status;
   const when = (iso) => (iso ? new Date(iso).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "");
   const stLine = st?.lastAt
-    ? `✅ 最後に受け取った: ${when(st.lastAt)}（これまでに${st.total ?? 0}件を自動で記録${st.lastAddedAt ? `・最後に記録 ${when(st.lastAddedAt)}` : ""}）`
+    ? `✅ 最後に受け取った: ${when(st.lastAt)}（これまでに${st.total ?? 0}件）`
     : "まだメールを受け取っていません。";
   const unread = st?.unread?.length
     ? `<div class="imp-warn"><b>読み取れなかったメール</b>${st.unread.map((u) => `<div>${esc(when(u.at))} ${esc(u.subject)}</div>`).join("")}<small>形が違うメールです。1通を転送して見せてもらえれば対応します。</small></div>`
     : "";
   return `
-    <section class="card">
-      <h2>💳 カード利用の自動反映</h2>
-      <p class="muted note">三井住友カードの「ご利用のお知らせ」メールが届く Gmail で、下のスクリプトを1回設定すると、10分おきにメールを読み、支払方法「カード」の支出として記録します。費目はお店の名前から選び、分からないときは「その他」に入れて <b>費目を確認</b> の印を付けます（直すと次から同じお店はその費目になります）。同じ日・同じ金額をアプリで入力済みなら記録しません。</p>
+    <details class="card card-setup" ${st?.lastAt && !openKeys.has("card:setup") ? "" : "open"} data-dk="card:setup">
+      <summary><h2 style="display:inline">⚙️ メール連携の設定</h2></summary>
+      <p class="muted note">三井住友カードの「ご利用のお知らせ」メールが届く Gmail で、下のスクリプトを1回設定すると、10分おきにメールを読んで、この画面の確認待ちに入れます（すぐには家計簿に入りません）。</p>
       <p class="note">${stLine}</p>
       ${unread}
       <div class="seg" role="radiogroup" aria-label="誰のGmail">${[["husband", "パパのGmail"], ["wife", "ママのGmail"]].map(([id, label]) => `<button role="radio" data-cardby="${id}" aria-checked="${cardAuto.by === id}" aria-selected="${cardAuto.by === id}">${label}</button>`).join("")}</div>
@@ -975,12 +983,145 @@ function cardAutoHtml() {
           <li>通知メールが届く Google アカウントで <b>script.google.com</b> を開き「新しいプロジェクト」</li>
           <li>中身を全部消して、コピーしたスクリプトを貼り付けて 💾 保存</li>
           <li>上の関数の選び欄で <b>setup</b> を選んで ▶実行。「承認が必要」→ アカウントを選ぶ →「詳細」→「（安全ではないページ）に移動」→「許可」</li>
-          <li>この画面の「最後に受け取った」が出れば完了です</li>
+          <li>この画面に「最後に受け取った」が出れば完了です</li>
         </ol>
         <p class="muted note">Gmail 以外のアドレスに届いている場合は、そのメールから Gmail へ自動転送してください。合言葉を変えたときは、スクリプトを貼り直します。</p>
       </details>
-    </section>`;
+    </details>`;
 }
+
+// 確認待ちの明細: 自動の突合の結果を見て、登録する・登録しない を決めて「反映」する（パパだけ）
+const cardRev = { data: null, loading: false, dec: new Map(), busy: false, msg: "" };
+
+function loadCardReview() {
+  if (cardRev.loading) return;
+  cardRev.loading = true;
+  api("/api/card-review")
+    .then(setCardReview)
+    .catch((e) => toast(e.message, true))
+    .finally(() => {
+      cardRev.loading = false;
+      if (state.setView === "card") render();
+    });
+}
+
+function setCardReview(r) {
+  cardRev.data = r;
+  // 決定の初期値: 同じ・似た明細があれば「登録しない」、無ければ「登録する」（費目は案のまま）
+  const keep = cardRev.dec;
+  cardRev.dec = new Map(r.pending.map((c) => [c.id, keep.get(c.id) ?? { action: c.match === "none" ? "add" : "skip", key: c.guessed ? `${c.categoryId}/${c.subId}` : "" }]));
+  if (state.data) state.data.cardPending = r.pending.length;
+}
+
+function cardReviewForm(d) {
+  if (!cardRev.data) {
+    loadCardReview();
+    return `<section class="card"><p class="empty">読み込み中…</p></section>${cardAutoHtml()}`;
+  }
+  const { pending, done } = cardRev.data;
+  const ix = treeIndex(d.tree);
+  const names = Object.fromEntries(d.members.map((m) => [m.id, m.name]));
+  const md = (date) => `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`;
+  const label = (cid, sid) => {
+    const c = ix.cat(cid);
+    const sub = ix.subName(cid, sid);
+    return `${c?.icon ?? "❓"} ${esc(c?.name ?? "削除された分類")}${sub && sub !== c?.name ? ` › ${esc(sub)}` : ""}`;
+  };
+  const options = (sel) =>
+    `<option value="" ${sel ? "" : "selected"} disabled>分類・費目を選んでください</option>` +
+    ix.cats
+      .map((c) => `<optgroup label="${esc(c.icon + " " + c.name)}">${c.subs.filter((x) => x.kind !== "invest").map((x) => `<option value="${esc(c.id + "/" + x.id)}" ${sel === `${c.id}/${x.id}` ? "selected" : ""}>${esc(c.name)} › ${esc(x.name)}</option>`).join("")}</optgroup>`)
+      .join("");
+  const MATCH = {
+    same: ["same", "✅ 同じ明細が入力済み"],
+    near: ["near", "🤔 似た明細あり（日付が違う）"],
+    none: ["none", "🆕 新しい明細"],
+  };
+  const row = (c) => {
+    const dec = cardRev.dec.get(c.id);
+    const [cls, text] = MATCH[c.match];
+    const t = c.target;
+    return `<div class="cr-row ${dec.action}">
+      <div class="cr-head"><span class="cr-date num">${md(c.date)}</span><span class="cr-shop">${esc(c.shop || "（お店の名前なし）")}</span><span class="num cr-amt">${yen(c.amount)}</span></div>
+      <div class="cr-match ${cls}">${text}${names[c.by] && c.by !== "husband" ? `<span class="who-badge">${esc(names[c.by])}のカード</span>` : ""}</div>
+      ${t ? `<div class="cr-target">入力済み: ${md(t.date)} ${label(t.categoryId, t.subId)}${t.type === "advance" ? "（立替）" : ""} ${yen(t.amount)}${t.memo ? `「${esc(t.memo)}」` : ""}<span class="who-badge">${esc(names[t.by] ?? (t.src === "mf" ? "MF" : ""))}</span></div>` : ""}
+      <div class="mode-seg cr-seg" role="radiogroup">
+        <button type="button" role="radio" data-crdec="${esc(c.id)}:add" aria-pressed="${dec.action === "add"}">登録する</button>
+        <button type="button" role="radio" data-crdec="${esc(c.id)}:skip" aria-pressed="${dec.action === "skip"}">登録しない</button>
+      </div>
+      ${dec.action === "add" ? `<select class="cr-cat" data-crcat="${esc(c.id)}" aria-label="分類・費目">${options(dec.key)}</select>${c.guessed ? "" : `<small class="muted">お店から費目が分からなかったので選んでください（次から覚えます）</small>`}` : ""}
+    </div>`;
+  };
+  const adds = pending.filter((c) => cardRev.dec.get(c.id).action === "add").length;
+  const unchosen = pending.filter((c) => cardRev.dec.get(c.id).action === "add" && !cardRev.dec.get(c.id).key).length;
+  const doneRow = (c) => `<div class="cr-done"><span class="num">${md(c.date)}</span><span class="cr-shop">${esc(c.shop)}</span><span class="num">${yen(c.amount)}</span><span class="muted">${c.status === "added" ? `登録 ${label(c.categoryId, c.subId)}` : "登録しない"}</span><button class="ghost small" data-crundo="${esc(c.id)}">戻す</button></div>`;
+  return `
+    <section class="card">
+      <h2>💳 カード明細の確認（パパだけ）</h2>
+      ${
+        pending.length
+          ? `<p class="muted note">利用通知メールの明細です。すでに入力された支出（ママ・パパの手入力、マネーフォワードの取り込み）と、<b>同じ金額・3日以内</b>のものを自動で探しました。決め方を確かめて「反映」を押すと家計簿に入ります。</p>
+        ${pending.map(row).join("")}
+        ${unchosen ? `<p class="note cr-need">登録する明細のうち${unchosen}件は、分類・費目を選んでください。</p>` : ""}
+        <button class="primary" id="cr-apply" ${cardRev.busy || unchosen ? "disabled" : ""}>${pending.length}件を反映（登録 ${adds}件・登録しない ${pending.length - adds}件）</button>`
+          : `<p class="empty">確認待ちの明細はありません。</p>`
+      }
+      ${cardRev.msg ? `<p class="note">${esc(cardRev.msg)}</p>` : ""}
+    </section>
+    ${done.length ? `<details class="card" ${dk("card:done")}><summary><h2 style="display:inline">反映した明細（${done.length}件・戻せます）</h2></summary>${done.map(doneRow).join("")}</details>` : ""}
+    ${cardAutoHtml()}`;
+}
+
+function bindCardReview() {
+  const redraw = () => {
+    const y = scrollY;
+    render();
+    scrollTo(0, y);
+  };
+  app.querySelectorAll("[data-crdec]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const [id, action] = b.dataset.crdec.split(":");
+      cardRev.dec.get(id).action = action;
+      redraw();
+    })
+  );
+  app.querySelectorAll("[data-crcat]").forEach((el) =>
+    el.addEventListener("change", () => {
+      cardRev.dec.get(el.dataset.crcat).key = el.value;
+      redraw();
+    })
+  );
+  const send = async (items, msg) => {
+    cardRev.busy = true;
+    redraw();
+    try {
+      const r = await api("/api/card-review", { method: "POST", body: { items } });
+      setCardReview(r);
+      cardRev.msg = msg(r);
+      refresh(); // 家計簿の表示を読み直す
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      cardRev.busy = false;
+      redraw();
+    }
+  };
+  $("#cr-apply")?.addEventListener("click", () => {
+    const items = cardRev.data.pending.map((c) => {
+      const dec = cardRev.dec.get(c.id);
+      const [categoryId, subId] = splitCatKey(dec.key);
+      return { id: c.id, action: dec.action, categoryId, subId, targetId: c.target?.id ?? null };
+    });
+    send(items, (r) => `反映しました: 登録 ${r.added}件・登録しない ${r.skipped}件`);
+  });
+  app.querySelectorAll("[data-crundo]").forEach((b) => b.addEventListener("click", () => send([{ id: b.dataset.crundo, action: "undo" }], () => "確認待ちに戻しました")));
+  bindCardAuto();
+}
+
+const splitCatKey = (k) => {
+  const i = k.indexOf("/");
+  return [k.slice(0, i), k.slice(i + 1)];
+};
 
 function bindCardAuto() {
   app.querySelectorAll("[data-cardby]").forEach((b) =>
@@ -1075,7 +1216,6 @@ function bindImport() {
   );
   $("#imp-apply")?.addEventListener("click", () => importRun("apply"));
   $("#imp-undo")?.addEventListener("click", () => importRun("undo"));
-  bindCardAuto();
 }
 
 // 設定画面の入力・ボタン
@@ -1083,6 +1223,7 @@ function bindSettings() {
   app.querySelectorAll("[data-setview]").forEach((b) => b.addEventListener("click", () => openSettings(b.dataset.setview)));
   app.querySelectorAll("details[data-dk]").forEach((el) => el.addEventListener("toggle", () => (el.open ? openKeys.add(el.dataset.dk) : openKeys.delete(el.dataset.dk))));
   if (state.setView === "import") return bindImport();
+  if (state.setView === "card") return bindCardReview();
   const D = state.draft?.data;
   if (!D) return;
   const on = (sel, ev, fn) => app.querySelectorAll(sel).forEach((el) => el.addEventListener(ev, () => fn(el)));

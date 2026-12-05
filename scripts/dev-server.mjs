@@ -10,7 +10,7 @@ createServer(async (req, res) => {
   const r = await handler({
     rawPath: url.pathname,
     queryStringParameters: Object.fromEntries(url.searchParams),
-    headers: { authorization: req.headers.authorization },
+    headers: req.headers,
     requestContext: { http: { method: req.method } },
     body: chunks.length ? Buffer.concat(chunks).toString() : undefined,
   });

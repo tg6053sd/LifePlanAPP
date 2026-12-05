@@ -257,7 +257,7 @@ nav.tabs button[aria-current="page"] { color: var(--accent); font-weight: 700; }
 .prow .dl { text-align: right; font-size: 13px; font-weight: 600; }
 .prow .bar.mini { grid-column: 1 / -1; height: 5px; margin-top: 0; }
 
-/* ---- 3区分（生活費・臨時費・投資） ---- */
+/* ---- 区分（生活費・臨時費・投資。固定費は下の4区分） ---- */
 :root { --special: #7c3aed; --special-soft: #ede4fd; --invest: #1d6fb8; --invest-soft: #dcebf8; --saving: #65a30d; }
 @media (prefers-color-scheme: dark) { :root { --special: #b794f6; --special-soft: #2a1f3d; --invest: #6cb4f0; --invest-soft: #15283a; --saving: #a3e635; } }
 .kind-badge { display: inline-block; font-size: 10.5px; font-weight: 700; padding: 0 5px; border-radius: 6px; margin-left: 5px; vertical-align: 1px; background: var(--line); color: var(--muted); }
@@ -442,3 +442,33 @@ select { border: 1.5px solid var(--line); background: var(--card); border-radius
 .cr-done button { grid-column: 3; grid-row: 2; padding: 4px 10px; font-size: 12px; }
 details.card > summary { cursor: pointer; list-style: none; }
 .cr-need { color: var(--warn); }
+
+/* ---- 4区分（生活費・固定費・臨時費・投資と立替）。2026-12-05 ---- */
+:root { --fixed: #be185d; --fixed-soft: #fce7f3; }
+@media (prefers-color-scheme: dark) { :root { --fixed: #f472b6; --fixed-soft: #3a1528; } }
+.kind-badge.fixed { background: var(--fixed-soft); color: var(--fixed); }
+.s-fixed { background: var(--fixed); }
+.kind-dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 6px; vertical-align: 0; background: var(--muted); }
+.kind-dot.living { background: var(--accent); }
+.kind-dot.fixed { background: var(--fixed); }
+.kind-dot.special { background: var(--special); }
+.kind-dot.invest { background: var(--invest); }
+.ktiles { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.ktile { display: grid; gap: 2px; text-align: left; background: var(--card); border: 0; border-radius: 14px; padding: 10px 12px; box-shadow: var(--shadow); color: inherit; border-top: 3px solid var(--line); }
+.ktile.living { border-top-color: var(--accent); }
+.ktile.fixed { border-top-color: var(--fixed); }
+.ktile.special { border-top-color: var(--special); }
+.ktile.invest { border-top-color: var(--invest); }
+.ktile .kt-label { font-size: 12.5px; font-weight: 700; color: var(--muted); }
+.ktile strong { font-size: 19px; }
+.ktile strong.over { color: var(--over); }
+.ktile small { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (min-width: 640px) { .ktiles { grid-template-columns: repeat(4, 1fr); } }
+.cat.flat { padding: 8px 0; }
+.cat.flat .ic { grid-row: auto; }
+.adv-sum { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 12px; }
+.adv-sum > div { background: var(--advance-soft); border-radius: 12px; padding: 8px 10px; display: grid; }
+.adv-sum small { font-size: 11px; color: var(--muted); }
+.adv-sum strong { font-size: 15px; }
+.adv-sum strong.warn { color: var(--advance); }
+.legend .lg { white-space: nowrap; }

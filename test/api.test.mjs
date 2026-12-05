@@ -30,13 +30,14 @@ test("合言葉が違うとログインできない", async () => {
   assert.equal((await call("GET", "/api/month", { token: "bad.token" })).status, 401);
 });
 
-test("12月の予算は初期値（生活費68.7万。ローン・管理費・保険も生活費。固定費は無い）で始まる", async () => {
+test("12月の予算は初期値（生活費54.0万＋固定費14.7万。住宅・車のローンは固定費、管理費・保険は生活費）で始まる", async () => {
   const t = await login("wife");
   const { data } = await call("GET", "/api/month", { token: t, q: { m: "2026-12" } });
   const sum = (g) => data.budget.categories.filter((c) => c.group === g).reduce((a, c) => a + c.budget, 0);
-  assert.equal(sum("living"), 687000);
-  assert.equal(sum("fixed"), 0);
-  assert.equal(data.budget.categories.find((c) => c.id === "housing").budget, 189000);
+  assert.equal(sum("living"), 540000);
+  assert.equal(sum("fixed"), 0); // 固定費は行ではなく fixed に費目ごと
+  assert.equal(data.budget.categories.find((c) => c.id === "housing").budget, 42000);
+  assert.deepEqual(data.budget.fixed, { "housing/ローン返済": 147000 }); // 自動車ローンの費目は一覧から外してある（MFでは車のローンも住宅 > ローン返済）
 });
 
 test("支出の追加・一覧・削除", async () => {
@@ -274,8 +275,9 @@ test("以前の形（費目1階層）の月を開くと、予算・支出・学�
   const e2 = await store.addExpense("2026-10", { amount: 3000, categoryId: "allowance", memo: "", date: "2026-10-03", by: "wife" });
   const m = await call("GET", "/api/month", { token: t, q: { m: "2026-10" } });
   assert.equal(m.data.budget.v, 4);
-  // 以前の固定費（ローン返済）は住宅の生活費の予算に入る
-  assert.equal(m.data.budget.categories.find((c) => c.id === "housing").budget, 147000);
+  // 以前の固定費（ローン返済）は、ローン返済の固定費の予算に入る
+  assert.equal(m.data.budget.categories.find((c) => c.id === "housing").budget, 0);
+  assert.equal(m.data.budget.fixed["housing/ローン返済"], 147000);
   assert.ok(!m.data.budget.categories.some((c) => c.group === "fixed"));
   const got = Object.fromEntries(m.data.expenses.map((e) => [e.id, e]));
   assert.equal(got[e1.id].subId, "その他食費");
@@ -418,7 +420,7 @@ test("分類・費目の追加・名前の変更・区分の変更・削除（�
   assert.equal((await call("PUT", "/api/tree", { token: me, body: { tree: { cats: restore } } })).status, 200);
 });
 
-test("以前の固定費の行は生活費の予算に合算（臨時費・投資の行は外す）。予算を保存すると固定費の行は残らない", async () => {
+test("以前の固定費の行は固定費・生活費の予算に移す（臨時費・投資の行は外す）。予算を保存すると固定費の行は残らない", async () => {
   const me = await login("husband");
   const store = (await import("../src/server/index.mjs")).storeForTest;
   const { DEFAULT_CATEGORIES } = await import("../src/server/defaults.mjs");
@@ -435,18 +437,23 @@ test("以前の固定費の行は生活費の予算に合算（臨時費・投�
   await store.putBudget("2029-10", { v: 2, categories: [...living, ...fixed] });
   const m = await call("GET", "/api/month", { token: me, q: { m: "2029-10" } });
   const by = Object.fromEntries(m.data.budget.categories.map((c) => [c.id, c]));
-  assert.equal(by.housing.budget, 189000);
-  assert.match(by.housing.note, /ローン返済・管理費・積立金込み/);
+  assert.equal(by.housing.budget, 42000); // 管理費は生活費
+  assert.match(by.housing.note, /管理費・積立金込み/);
+  assert.equal(m.data.budget.fixed["housing/ローン返済"], 147000); // ローンは固定費
   assert.equal(by.insure.budget, 1000);
   assert.equal(by.other.budget, 8000); // 費目に無い名前の行は「その他」へ
   assert.ok(!m.data.budget.categories.some((c) => c.group === "fixed"));
-  assert.equal(m.data.budget.categories.reduce((a, c) => a + c.budget, 0), 497000 + 147000 + 42000 + 1000 + 8000);
-  // 保存すると固定費の行は無くなる（送られても生活費の行として扱う）
-  assert.equal((await call("PUT", "/api/budget", { token: me, body: { month: "2029-10", categories: m.data.budget.categories } })).status, 200);
-  assert.ok(!(await store.getBudget("2029-10")).categories.some((c) => c.group === "fixed"));
+  const base = 497000; // 初期値の生活費（住宅・保険は0にした）
+  assert.equal(m.data.budget.categories.reduce((a, c) => a + c.budget, 0), base + 42000 + 1000 + 8000);
+  // 保存すると固定費の行は無くなり、固定費の予算は fixed に残る
+  assert.equal((await call("PUT", "/api/budget", { token: me, body: { month: "2029-10", categories: m.data.budget.categories, fixed: m.data.budget.fixed } })).status, 200);
+  const saved = await store.getBudget("2029-10");
+  assert.ok(!saved.categories.some((c) => c.group === "fixed"));
+  assert.equal(saved.fixed["housing/ローン返済"], 147000);
   const y = await call("GET", "/api/year", { token: me, q: { y: "2029" } });
   assert.equal(y.data.months[9].budget.invest, 0);
-  assert.equal(y.data.months[9].budget.daily, 695000);
+  assert.equal(y.data.months[9].budget.daily, base + 42000 + 1000 + 8000);
+  assert.equal(y.data.months[9].budget.fixed, 147000);
 });
 
 
@@ -457,7 +464,7 @@ test("Excelの予実で実績の無い費目は入力の一覧に出さない（
   assert.ok(ix.isSub("food", "食料品") && ix.isSub("transport", "帰省") && ix.isSub("car", "車検・整備") && ix.isSub("tax", "固定資産税"));
   assert.equal(ix.subName("daily", "タバコ"), "タバコ"); // 消した費目も名前は引ける
   // いつもの費目が消えた分類は、残った費目に
-  assert.equal(ix.defaultSub("housing"), "ローン返済");
+  assert.equal(ix.defaultSub("housing"), "管理費・積立金"); // ローン返済は固定費なので、生活費の費目を先に
   assert.equal(ix.defaultSub("other"), "寄付金");
   // 一度整理した一覧は、あとで足し直した費目を消さない
   const t = defaultTree();
@@ -699,4 +706,42 @@ test("立替払いの費目は支出に入らない: 支出として入れても
   assert.deepEqual(mar.advances.map((e) => e.dir).sort(), ["back", "out"]);
   const again = await call("POST", "/api/import", { token: h, body: { step: "apply", months: ["2030-03"], records: recs, income: true } });
   assert.equal(again.data.months[0].added, 0);
+});
+
+test("固定費: ローン返済は固定費（保存済みの一覧にも1回だけ）。集計・予算のコピー・年間累計で生活費とは別に数える", async () => {
+  const { defaultTree, upgradeKinds, treeIndex, splitByKind } = await import("../src/web/categories.mjs");
+  const kind = (t, c, s) => t.cats.find((x) => x.id === c).subs.find((x) => x.id === s).kind;
+  assert.equal(kind(defaultTree(), "housing", "ローン返済"), "fixed");
+  assert.equal(kind(defaultTree(), "housing", "管理費・積立金"), "living");
+  // 以前に保存した一覧（kindsV: 1、ローン返済は生活費）→ 固定費に。その後に生活費へ戻したものは変えない
+  const d = defaultTree();
+  const old = { ...d, kindsV: 1, cats: d.cats.map((c) => ({ ...c, subs: c.subs.map((x) => ({ ...x, kind: x.id === "ローン返済" ? "living" : x.kind })) })) };
+  const up = upgradeKinds(old);
+  assert.equal(kind(up, "housing", "ローン返済"), "fixed");
+  assert.equal(kind(upgradeKinds({ ...old, kindsV: 2 }), "housing", "ローン返済"), "living");
+  const k = splitByKind(
+    [
+      { categoryId: "housing", subId: "ローン返済", amount: 103638 },
+      { categoryId: "housing", subId: "管理費・積立金", amount: 42000 },
+      { categoryId: "special", subId: "立替払い", amount: 5000 },
+    ],
+    treeIndex(up)
+  );
+  assert.deepEqual([k.livingTotal, k.fixedTotal, k.fixed["housing/ローン返済"]], [42000, 103638, 103638]);
+
+  // サーバー: 予算の固定費は次の月にコピーされ、年間累計に固定費の予算と実績が出る
+  const h = await login("husband");
+  const w = await login("wife");
+  await call("GET", "/api/month", { token: h, q: { m: "2031-01" } });
+  const put = await call("PUT", "/api/budget", { token: h, body: { month: "2031-01", categories: (await call("GET", "/api/month", { token: h, q: { m: "2031-01" } })).data.budget.categories, fixed: { "housing/ローン返済": 150000 } } });
+  assert.equal(put.status, 200);
+  assert.equal((await call("PUT", "/api/budget", { token: h, body: { month: "2031-01", categories: [{ id: "food", name: "食費", budget: 1 }], fixed: { "bad key": 1 } } })).status, 400);
+  await call("POST", "/api/expenses", { token: h, body: { amount: 103638, categoryId: "housing", subId: "ローン返済", date: "2031-02-27" } });
+  const feb = await call("GET", "/api/month", { token: w, q: { m: "2031-02" } });
+  assert.equal(feb.data.budget.fixed["housing/ローン返済"], 150000);
+  const y = await call("GET", "/api/year", { token: w, q: { y: "2031" } });
+  assert.equal(y.data.months[1].budget.fixed, 150000);
+  assert.equal(y.data.months[1].actual.fixed, 103638);
+  assert.equal(y.data.months[1].actual.daily, 0);
+  assert.equal(y.data.months[1].budget.income, undefined); // 収入はママには出さない
 });

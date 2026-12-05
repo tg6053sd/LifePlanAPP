@@ -110,7 +110,7 @@ async function refresh() {
   }
 }
 
-// 生活費は生活費の費目だけで集計する（臨時費・投資の費目は別枠）
+// 生活費は生活費の費目だけで集計する（固定費・臨時費・投資の費目と立替は別枠）
 function summarize(d) {
   const k = splitByKind(d.expenses, ix);
   const spent = k.living;
@@ -125,18 +125,33 @@ function summarize(d) {
   const mi = Number(d.month.slice(5)) - 1;
   const plan = d.special?.plan ?? {};
   const keys = new Set([...Object.keys(plan).filter((key) => plan[key][mi] > 0), ...Object.keys(k.special)]);
-  const special = [...keys]
-    .map((key) => {
-      const [cid, sid] = splitKey(key);
-      const c = ix.cat(cid);
-      return { key, cid, sid, icon: c?.icon ?? "❓", catName: c?.name ?? "", name: ix.subName(cid, sid), plan: plan[key]?.[mi] ?? 0, spent: k.special[key] ?? 0 };
-    })
-    .sort((a, b) => b.plan - a.plan || b.spent - a.spent);
+  const byPlan = (a, b) => b.plan - a.plan || b.spent - a.spent;
+  const special = [...keys].map((key) => subItem(key, plan[key]?.[mi] ?? 0, k.special[key] ?? 0)).sort(byPlan);
+  // 固定費: この月の予算（費目ごと）と払った額
+  const fixedPlan = d.budget.fixed ?? {};
+  const fixed = [...new Set([...Object.keys(fixedPlan), ...Object.keys(k.fixed)])]
+    .map((key) => subItem(key, fixedPlan[key] ?? 0, k.fixed[key] ?? 0))
+    .filter((x) => x.plan || x.spent)
+    .sort(byPlan);
+  // 投資（実績だけ）と立替（立て替えた・戻った。収入にも支出にも入らない）
+  const invest = Object.keys(k.invest).map((key) => subItem(key, 0, k.invest[key])).sort(byPlan);
+  const adv = d.advances ?? [];
+  const advOut = adv.filter((e) => e.dir !== "back").reduce((a, e) => a + e.amount, 0);
+  const advBack = adv.filter((e) => e.dir === "back").reduce((a, e) => a + e.amount, 0);
   return {
-    cats, living, special, k,
+    cats, living, fixed, special, invest, k,
     livingBudget: sum(living, "budget"), livingSpent: sum(living, "spent"),
+    fixedPlan: sum(fixed, "plan"), fixedSpent: k.fixedTotal,
     specialPlan: sum(special, "plan"), specialSpent: k.specialTotal,
+    investSpent: k.investTotal, advOut, advBack, advCount: adv.length,
   };
+}
+
+// "分類id/費目id" の1行（ホームの固定費・臨時費・投資）
+function subItem(key, plan, spent) {
+  const [cid, sid] = splitKey(key);
+  const c = ix.cat(cid);
+  return { key, cid, sid, icon: c?.icon ?? "❓", catName: c?.name ?? "", name: ix.subName(cid, sid), plan, spent };
 }
 
 function splitKey(key) {
@@ -196,6 +211,7 @@ function render() {
     scrollTo(0, 0);
     openSettings("card");
   });
+  app.querySelectorAll("[data-jump]").forEach((b) => b.addEventListener("click", () => document.getElementById(b.dataset.jump)?.scrollIntoView({ behavior: "smooth", block: "start" })));
   app.querySelectorAll("[data-cat]").forEach((b) => b.addEventListener("click", () => openAdd(b.dataset.cat, b.dataset.sub)));
   app.querySelectorAll("[data-del]").forEach((b) =>
     b.addEventListener("click", (ev) => {
@@ -250,15 +266,64 @@ function homeHtml(d) {
       <div class="bar ${lvl}"><span style="width:${pct}%"></span></div>
       ${left > 0 ? `<div class="pace">あと${left}日。1日あたり <strong class="num">${yen(perDay)}</strong> まで使えます</div>` : ""}
     </section>
+    ${kindTilesHtml(s)}
     ${d.cardPending ? `<button class="alert card-pending" data-act="card-review">💳 カード明細が${d.cardPending}件 確認待ちです（同じ明細の入力がないか自動で調べました）›</button>` : ""}
     ${over.length ? `<div class="alert over">⚠️ 予算オーバー: ${over.map((c) => `${esc(c.name)}（${yen(-c.rest)}超え）`).join("、")}</div>` : ""}
     ${warn.length ? `<div class="alert warn">もうすぐ予算: ${warn.map((c) => `${esc(c.name)}（残り${yen(c.rest)}）`).join("、")}</div>` : ""}
-    <section class="card">
-      <h2>分類ごとの残り（タップで入力）</h2>
+    <section class="card" id="k-living">
+      <h2><span class="kind-dot living"></span>生活費（分類ごとの残り・タップで入力）</h2>
       <div class="cats">${s.living.filter((c) => c.budget > 0 || c.spent > 0).map(catHtml).join("")}</div>
     </section>
+    ${fixedCardHtml(s)}
     ${specialCardHtml(s)}
-    <p class="muted" style="text-align:center;font-size:13px;margin:0">今月の生活費の予算 ${man(s.livingBudget)}${s.specialPlan ? `・臨時費の予定 ${man(s.specialPlan)}` : ""}</p>`;
+    ${investCardHtml(s)}
+    <p class="muted" style="text-align:center;font-size:13px;margin:0">今月の生活費の予算 ${man(s.livingBudget)}${s.fixedPlan ? `・固定費 ${man(s.fixedPlan)}` : ""}${s.specialPlan ? `・臨時費の予定 ${man(s.specialPlan)}` : ""}</p>`;
+}
+
+// ホームの上の4つの枠: 生活費・固定費・臨時費・投資と立替（タップでその枠へ）
+function kindTilesHtml(s) {
+  const tile = (id, label, main, sub, over) => `<button class="ktile ${id}" data-jump="k-${id}">
+      <span class="kt-label"><span class="kind-dot ${id}"></span>${label}</span>
+      <strong class="num ${over ? "over" : ""}">${yen(main)}</strong>
+      <small class="num muted">${sub}</small>
+    </button>`;
+  const advRest = s.advOut - s.advBack;
+  return `<div class="ktiles">
+    ${tile("living", "生活費", s.livingSpent, `予算 ${yen(s.livingBudget)}`, s.livingSpent > s.livingBudget)}
+    ${tile("fixed", "固定費", s.fixedSpent, s.fixedPlan ? `予算 ${yen(s.fixedPlan)}` : "予算なし", s.fixedPlan > 0 && s.fixedSpent > s.fixedPlan)}
+    ${tile("special", "臨時費", s.specialSpent, s.specialPlan ? `予定 ${yen(s.specialPlan)}` : "予定なし", s.specialSpent > s.specialPlan)}
+    ${tile("invest", "投資・立替", s.investSpent, advRest ? `立替 未精算 ${yen(advRest)}` : "立替 未精算なし", false)}
+  </div>`;
+}
+
+// 費目ごとの予実の行（固定費・臨時費）。planLabel = 「予算」「予定」
+// 固定費は予算どおり払うのがふつうなので、超えたときだけ色を付ける（warn = false）
+function subRowsHtml(items, planLabel, warn = true) {
+  return `<div class="cats">${items
+    .map((x) => {
+      const lvl = x.plan ? (x.spent > x.plan ? "over" : warn && x.spent >= x.plan * 0.8 ? "warn" : "") : x.spent ? "over" : "";
+      const pct = x.plan ? Math.min(100, (x.spent / x.plan) * 100) : x.spent ? 100 : 0;
+      return `<button class="cat" data-cat="${esc(x.cid)}" data-sub="${esc(x.sid)}">
+        <span class="ic">${x.icon}</span>
+        <span class="nm">${esc(x.name)}<span class="sub-name"> ${esc(x.catName)}</span></span>
+        <span class="rest num ${lvl}">${x.plan ? (x.spent > x.plan ? `${yen(x.spent - x.plan)}超え` : `残り${yen(x.plan - x.spent)}`) : `${planLabel}なし`}</span>
+        <div class="bar ${lvl}"><span style="width:${pct}%"></span></div>
+        <span class="meta num"><span>使った ${yen(x.spent)}</span><span>${planLabel} ${yen(x.plan)}</span></span>
+      </button>`;
+    })
+    .join("")}</div>`;
+}
+
+// 固定費（住宅ローン・車のローンなど毎月ほぼ決まった額）: 費目ごとの毎月の予算と払った額
+function fixedCardHtml(s) {
+  if (!s.fixed.length) return "";
+  const over = s.fixedPlan > 0 && s.fixedSpent > s.fixedPlan;
+  return `
+    <section class="card" id="k-fixed">
+      <h2><span class="kind-dot fixed"></span>今月の固定費（ローンなど）</h2>
+      <div class="sp-total num"><span>払った <strong class="${over ? "over" : ""}">${yen(s.fixedSpent)}</strong></span><span class="muted">予算 ${yen(s.fixedPlan)}</span></div>
+      ${subRowsHtml(s.fixed, "予算", false)}
+    </section>`;
 }
 
 // 臨時費（その月特有の出費）: 生活費とは別枠。年間予算のうち、この月に割り当てた分と使った額
@@ -266,23 +331,39 @@ function specialCardHtml(s) {
   if (!s.special.length) return "";
   const over = s.specialSpent > s.specialPlan;
   return `
-    <section class="card">
-      <h2>今月の臨時費（生活費とは別枠）</h2>
+    <section class="card" id="k-special">
+      <h2><span class="kind-dot special"></span>今月の臨時費（生活費とは別枠）</h2>
       <div class="sp-total num"><span>使った <strong class="${over ? "over" : ""}">${yen(s.specialSpent)}</strong></span><span class="muted">予定 ${yen(s.specialPlan)}</span></div>
-      <div class="cats">${s.special
-        .map((x) => {
-          const lvl = x.plan ? (x.spent > x.plan ? "over" : x.spent >= x.plan * 0.8 ? "warn" : "") : x.spent ? "over" : "";
-          const pct = x.plan ? Math.min(100, (x.spent / x.plan) * 100) : x.spent ? 100 : 0;
-          return `<button class="cat" data-cat="${esc(x.cid)}" data-sub="${esc(x.sid)}">
-            <span class="ic">${x.icon}</span>
-            <span class="nm">${esc(x.name)}<span class="sub-name"> ${esc(x.catName)}</span></span>
-            <span class="rest num ${lvl}">${x.plan ? (x.spent > x.plan ? `${yen(x.spent - x.plan)}超え` : `残り${yen(x.plan - x.spent)}`) : "予定なし"}</span>
-            <div class="bar ${lvl}"><span style="width:${pct}%"></span></div>
-            <span class="meta num"><span>使った ${yen(x.spent)}</span><span>予定 ${yen(x.plan)}</span></span>
-          </button>`;
-        })
-        .join("")}</div>
+      ${subRowsHtml(s.special, "予定")}
       <p class="muted" style="font-size:12px;margin:8px 0 0">年間でいくら使えるかは「📊レポート」の「年間」で見られます。</p>
+    </section>`;
+}
+
+// 投資（NISA積立など。予算は立てず実績だけ）と立替（収入にも支出にも入らない。立て替えた・戻った・未精算）
+function investCardHtml(s) {
+  if (!s.invest.length && !s.advCount) return "";
+  const advRest = s.advOut - s.advBack;
+  return `
+    <section class="card" id="k-invest">
+      <h2><span class="kind-dot invest"></span>今月の投資・立替</h2>
+      <div class="sp-total num"><span>投資 <strong>${yen(s.investSpent)}</strong></span></div>
+      ${s.invest.length
+        ? `<div class="cats">${s.invest
+            .map((x) => `<button class="cat flat" data-cat="${esc(x.cid)}" data-sub="${esc(x.sid)}">
+              <span class="ic">${x.icon}</span>
+              <span class="nm">${esc(x.name)}<span class="sub-name"> ${esc(x.catName)}</span></span>
+              <span class="rest num">${yen(x.spent)}</span>
+            </button>`)
+            .join("")}</div>`
+        : `<p class="muted note">今月の投資はまだありません。</p>`}
+      ${s.advCount
+        ? `<div class="adv-sum num">
+            <div><small>🔁 立て替えた</small><strong>${yen(s.advOut)}</strong></div>
+            <div><small>戻った</small><strong>${yen(s.advBack)}</strong></div>
+            <div><small>未精算</small><strong class="${advRest > 0 ? "warn" : ""}">${yen(advRest)}</strong></div>
+          </div>
+          <p class="muted note">立替は収入にも支出にも入りません。明細は「🧾履歴」で見られます。</p>`
+        : ""}
     </section>`;
 }
 
@@ -538,7 +619,7 @@ function monthReportHtml() {
 }
 
 // ---------------- 年間の累計 ----------------
-// 収入 → 生活費 → 臨時費 → 余剰 → 投資 → 貯蓄 の流れを、今月までの累計と年間の予算で見る。
+// 収入 → 生活費 → 固定費 → 臨時費 → 余剰 → 投資 → 貯蓄 の流れを、今月までの累計と年間の予算で見る。
 // 収入・余剰・投資・貯蓄はパパの画面だけ（サーバーもママには収入を返さない）
 function yearHtml(d) {
   const Y = state.year;
@@ -551,13 +632,13 @@ function yearHtml(d) {
   const incomeA = (x) => x.actual.income ?? x.budget.income;
   const missing = admin ? started.filter((x) => x.actual.income == null && x.budget.income > 0).map((x) => Number(x.month.slice(5))) : [];
   const totals = (rows, pick) => {
-    const t = { income: 0, daily: 0, special: 0, invest: 0 };
+    const t = { income: 0, daily: 0, fixed: 0, special: 0, invest: 0 };
     for (const x of rows) {
       const v = pick(x);
       for (const k of Object.keys(t)) t[k] += (k === "income" && pick === actualOf ? incomeA(x) : v[k]) ?? 0;
     }
     t.living = t.daily;
-    t.surplus = t.income - t.living - t.special;
+    t.surplus = t.income - t.living - t.fixed - t.special;
     t.saving = t.surplus - t.invest;
     return t;
   };
@@ -581,48 +662,50 @@ function yearHtml(d) {
 
   let flow = "";
   if (admin) {
-    // 収入の使い道（実績）: 生活費・臨時費・投資・貯蓄の割合
-    const base = Math.max(A.income, A.living + A.special + A.invest, 1);
+    // 収入の使い道（実績）: 生活費・固定費・臨時費・投資・貯蓄の割合
+    const base = Math.max(A.income, A.living + A.fixed + A.special + A.invest, 1);
     const seg = (v, cls, label) => (v > 0 ? `<span class="${cls}" style="width:${(v / base) * 100}%" title="${label} ${yen(v)}"></span>` : "");
     flow = `
     <section class="card summary">
       <h2>${yr}年の収支（${range || "まだ始まっていません"}の累計）</h2>
       <div class="big num ${A.saving < 0 ? "over" : ""}">${A.saving < 0 ? "−" : ""}${yen(Math.abs(A.saving))}</div>
       <div class="sub num"><span>貯蓄に残った額</span><span>予算では ${yen(P.saving)}</span></div>
-      <div class="stack">${seg(A.living, "s-living", "生活費")}${seg(A.special, "s-special", "臨時費")}${seg(A.invest, "s-invest", "投資")}${seg(Math.max(0, A.saving), "s-saving", "貯蓄")}</div>
-      <p class="legend muted"><i class="s-living"></i>生活費 <i class="s-special"></i>臨時費 <i class="s-invest"></i>投資 <i class="s-saving"></i>貯蓄${A.saving < 0 ? `<span class="bad">（収入を${yen(-A.saving)}上回り）</span>` : ""}</p>
+      <div class="stack">${seg(A.living, "s-living", "生活費")}${seg(A.fixed, "s-fixed", "固定費")}${seg(A.special, "s-special", "臨時費")}${seg(A.invest, "s-invest", "投資")}${seg(Math.max(0, A.saving), "s-saving", "貯蓄")}</div>
+      <p class="legend muted">${[["s-living", "生活費"], ["s-fixed", "固定費"], ["s-special", "臨時費"], ["s-invest", "投資"], ["s-saving", "貯蓄"]].map(([c, l]) => `<span class="lg"><i class="${c}"></i>${l}</span>`).join(" ")}${A.saving < 0 ? `<span class="bad">（収入を${yen(-A.saving)}上回り）</span>` : ""}</p>
       <div class="flow">
         <div class="frow head muted"><span></span><span>予算</span><span>実績</span><span>差</span></div>
         ${line("収入", "income", "more")}
         ${line("生活費", "living", "less")}
+        ${line("固定費", "fixed", "less")}
         ${line("臨時費", "special", "less")}
         ${line("余剰", "surplus", "more", "total")}
         ${line("投資", "invest", null)}
         ${line("貯蓄", "saving", "more", "total")}
       </div>
-      <p class="muted note">余剰 = 収入 − 生活費 − 臨時費、貯蓄 = 余剰 − 投資。予算は${range || "その年"}の分。${
+      <p class="muted note">余剰 = 収入 − 生活費 − 固定費 − 臨時費、貯蓄 = 余剰 − 投資。予算は${range || "その年"}の分。${
         missing.length ? `<br>収入の実績が未入力の月（${missing.join("・")}月）は予定の額で計算しています。` : ""
       }</p>
       <details class="fixed annual">
         <summary><span>年間の予算（1〜12月）</span><span class="num">貯蓄 ${man(full.saving)}</span></summary>
-        ${[["収入", "income"], ["生活費", "living"], ["臨時費", "special"], ["余剰", "surplus"], ["投資", "invest"], ["貯蓄", "saving"]]
+        ${[["収入", "income"], ["生活費", "living"], ["固定費", "fixed"], ["臨時費", "special"], ["余剰", "surplus"], ["投資", "invest"], ["貯蓄", "saving"]]
           .map(([l, k]) => `<div class="row"><span>${l}</span><span class="num">${yen(full[k])}</span></div>`)
           .join("")}
       </details>
     </section>`;
   }
 
-  // 生活費トータルと臨時費、それを足したもの（ママの画面にも出す）
+  // 生活費・固定費・臨時費と、それを足したもの（ママの画面にも出す）
   const specialYear = sum(Y.special, (x) => sum(x.plan, (v) => v));
   const specialUsed = sum(Y.special, (x) => sum(x.actual, (v) => v));
   const both = `
     <section class="card">
-      <h2>生活費と臨時費（${range || "累計"}）</h2>
+      <h2>生活費・固定費・臨時費（${range || "累計"}）</h2>
       <div class="flow">
         <div class="frow head muted"><span></span><span>予算</span><span>実績</span><span>差</span></div>
         ${line("生活費", "living", "less")}
+        ${line("固定費", "fixed", "less")}
         ${line("臨時費", "special", "less")}
-        <div class="frow total"><span>合計</span><span class="num">${yen(P.living + P.special)}</span><span class="num strong">${yen(A.living + A.special)}</span><span class="num">${diffHtml(A.living + A.special - P.living - P.special, "less")}</span></div>
+        <div class="frow total"><span>合計</span><span class="num">${yen(P.living + P.fixed + P.special)}</span><span class="num strong">${yen(A.living + A.fixed + A.special)}</span><span class="num">${diffHtml(A.living + A.fixed + A.special - P.living - P.fixed - P.special, "less")}</span></div>
       </div>
       <div class="sp-year">
         <div><small>臨時費の年間の枠</small><strong class="num">${yen(specialYear)}</strong></div>
@@ -632,13 +715,16 @@ function yearHtml(d) {
     </section>`;
 
   // 月ごと（万円）。未来の月は予算を薄く表示
-  const cols = admin ? [["income", "収入"], ["living", "生活費"], ["special", "臨時費"], ["invest", "投資"], ["saving", "貯蓄"]] : [["living", "生活費"], ["special", "臨時費"], ["both", "合計"]];
+  const cols = admin
+    ? [["income", "収入"], ["living", "生活"], ["fixed", "固定"], ["special", "臨時"], ["invest", "投資"], ["saving", "貯蓄"]]
+    : [["living", "生活費"], ["fixed", "固定費"], ["special", "臨時費"], ["both", "合計"]];
   const monthVals = (x, src) => {
     const v = { ...src };
     if (src === x.actual) v.income = incomeA(x);
     v.living = v.daily;
-    v.both = v.living + v.special;
-    v.saving = (v.income ?? 0) - v.living - v.special - v.invest;
+    v.fixed ??= 0;
+    v.both = v.living + v.fixed + v.special;
+    v.saving = (v.income ?? 0) - v.living - v.fixed - v.special - v.invest;
     return v;
   };
   const table = `
@@ -654,7 +740,8 @@ function yearHtml(d) {
             const cell = ([k]) => {
               if (x.started && !x.hasBudget && k !== "income") return `<span class="muted">—</span>`; // アプリを使い始める前の月
               if (!x.started) return `<span class="num muted plan">${x.hasBudget || k === "special" || k === "income" ? m1(p[k]) : "—"}</span>`;
-              const over = ["living", "special", "daily", "both"].includes(k) ? a[k] > p[k] : k === "saving" || k === "income" ? a[k] < p[k] : false;
+              // 固定費の予算を立てる前の月（ローンを生活費の予算に入れていた月）は、固定費だけでは赤にしない
+              const over = k === "fixed" && !p.fixed ? false : ["living", "fixed", "special", "daily", "both"].includes(k) ? a[k] > p[k] : k === "saving" || k === "income" ? a[k] < p[k] : false;
               const est = k === "income" || k === "saving" ? x.actual.income == null && x.budget.income > 0 : false;
               return `<span class="num ${over ? "bad" : ""}" title="予算 ${yen(p[k])}">${m1(a[k])}${est ? "<sup>予</sup>" : ""}</span>`;
             };
@@ -720,7 +807,7 @@ function ensureDraft(d) {
   if (state.draft?.key === key) return true;
   if (view === "card") return true; // カード明細は cardRev を使う
   if (view === "import") return true; // 取り込みは state.imp を使う（月を変えても選んだファイルは残す）
-  if (view === "budget") state.draft = { key, data: structuredClone(d.budget.categories) };
+  if (view === "budget") state.draft = { key, data: { lines: structuredClone(d.budget.categories), fixed: { ...(d.budget.fixed ?? {}) } } };
   else if (view === "special") state.draft = { key, data: { plan: structuredClone(d.special.plan), notes: structuredClone(d.special.notes ?? {}) } };
   else if (view === "tree") state.draft = { key, data: d.tree.cats.filter((c) => !c.deleted).map((c) => ({ ...c, subs: c.subs.filter((x) => !x.deleted).map((x) => ({ ...x })) })) };
   else if (view === "income") {
@@ -758,10 +845,14 @@ const numVal = (v) => Number(String(v).replace(/[^\d]/g, "") || 0);
 const saveRow = (d, label, id) =>
   d.me.admin ? `<button class="primary" id="${id}">${label}</button>` : `<p class="muted" style="font-size:13px;margin:0">変更はパパの画面からできます。</p>`;
 
-// 月の予算: 生活費は分類ごと（名前は「分類・費目」で変える）。ローン・保険・管理費なども、その分類の生活費に入れる
+// 月の予算: 生活費は分類ごと（名前は「分類・費目」で変える）、固定費は費目ごと（区分が「固定費」の費目）
 function budgetForm(d) {
-  const lines = state.draft.data;
+  const { lines, fixed } = state.draft.data;
   const dis = d.me.admin ? "" : "disabled";
+  const fixedItems = Object.keys(fixed).map((key) => {
+    const [cid, sid] = splitKey(key);
+    return { key, icon: ix.cat(cid)?.icon ?? "❓", name: ix.subName(cid, sid), cat: ix.cat(cid)?.name ?? "" };
+  });
   return `
     <section class="card">
       <h2>生活費の予算（分類ごと・毎月）</h2>
@@ -770,7 +861,18 @@ function budgetForm(d) {
         <input id="b-${i}" data-b="${i}" data-f="budget" inputmode="numeric" value="${c.budget}" ${dis}></div>`)
         .join("")}
       <div class="total-row"><span>生活費 計</span><span class="num" id="total-daily">${yen(budgetTotal({ categories: lines }))}</span></div>
-      <p class="muted note">生活費の費目がある分類だけが並びます。住宅ローン・管理費・保険なども、それぞれの分類の生活費です（明細で実績を記録します）。臨時費は「臨時費」で年間の予算を立てます。投資（NISA積立など）は予算を立てず、実績だけを見ます。</p>
+      <p class="muted note">生活費の費目がある分類だけが並びます。臨時費は「臨時費」で年間の予算を立てます。投資（NISA積立など）は予算を立てず、実績だけを見ます。</p>
+    </section>
+    <section class="card">
+      <h2>固定費の予算（費目ごと・毎月）</h2>
+      ${fixedItems.length
+        ? fixedItems
+            .map((x) => `<div class="edit-row"><span>${x.icon}</span><label for="f-${esc(x.key)}">${esc(x.name)}<small class="muted" style="display:block;font-size:11px">${esc(x.cat)}</small></label>
+        <input id="f-${esc(x.key)}" data-fx="${esc(x.key)}" inputmode="numeric" value="${fixed[x.key]}" ${dis}></div>`)
+            .join("")
+        : `<p class="empty">固定費の費目がありません。</p>`}
+      <div class="total-row"><span>固定費 計</span><span class="num" id="total-fixed">${yen(Object.values(fixed).reduce((a, v) => a + v, 0))}</span></div>
+      <p class="muted note">住宅ローン・車のローンなど、毎月ほぼ決まった額です。どの費目を固定費にするかは「分類・費目」の区分で選べます（MFでは車のローンも「住宅 › ローン返済」に入っています）。</p>
     </section>
     ${saveRow(d, "この月の予算を保存", "save-budget")}
     ${d.me.admin ? `<p class="muted" style="font-size:13px;margin:0">次の月を開くと、この月の予算が自動でコピーされます。</p>` : ""}`;
@@ -850,7 +952,7 @@ function treeForm() {
   return `
     <section class="card">
       <h2>分類・費目</h2>
-      <p class="muted note">費目ごとに区分を選びます。<b>生活費</b>は毎月の予算で、<b>臨時費</b>は年間の予算を月別に割り当てて別枠で、<b>投資</b>は収支の中で投資として見ます。名前を変えても過去の支出はそのまま新しい名前で出ます。消した費目の過去の支出は残ります。</p>
+      <p class="muted note">費目ごとに区分（ホームのどこに出すか）を選びます。<b>生活費</b>は分類ごとの毎月の予算で、<b>固定費</b>（ローンなど）は費目ごとの毎月の予算で、<b>臨時費</b>は年間の予算を月別に割り当てて別枠で、<b>投資</b>は収支の中で投資として見ます。名前を変えても過去の支出はそのまま新しい名前で出ます。消した費目の過去の支出は残ります。</p>
       ${cats
         .map((c, ci) => {
           const count = (k) => c.subs.filter((x) => x.kind === k).length;
@@ -1235,10 +1337,14 @@ function bindSettings() {
 
   if (state.setView === "budget") {
     on("[data-b]", "input", (el) => {
-      D[Number(el.dataset.b)].budget = numVal(el.value);
-      $("#total-daily").textContent = yen(budgetTotal({ categories: D }));
+      D.lines[Number(el.dataset.b)].budget = numVal(el.value);
+      $("#total-daily").textContent = yen(budgetTotal({ categories: D.lines }));
     });
-    $("#save-budget")?.addEventListener("click", () => saveSetting("/api/budget", { month: state.month, categories: D }, "予算を保存しました"));
+    on("[data-fx]", "input", (el) => {
+      D.fixed[el.dataset.fx] = numVal(el.value);
+      $("#total-fixed").textContent = yen(Object.values(D.fixed).reduce((a, v) => a + v, 0));
+    });
+    $("#save-budget")?.addEventListener("click", () => saveSetting("/api/budget", { month: state.month, categories: D.lines, fixed: D.fixed }, "予算を保存しました"));
   }
 
   if (state.setView === "special") {
@@ -1476,8 +1582,8 @@ function openAdd(categoryId, subId, edit) {
       return;
     }
     const kind = selected ? ix.kindOf(selected, selectedSub) : null;
-    // 生活費は分類の残り、臨時費はこの月の予定の残り、投資は残りを出さない
-    let c = kind === "living" ? cats.find((x) => x.id === selected)?.line : kind === "special" ? specialLine() : null;
+    // 生活費は分類の残り、固定費はこの月の予算の残り、臨時費はこの月の予定の残り、投資は残りを出さない
+    let c = kind === "living" ? cats.find((x) => x.id === selected)?.line : kind === "special" || kind === "fixed" ? subLine(kind) : null;
     // 直すときは、今の入力の分を残りに戻して計算する
     if (c && rec && edit.type === "expense" && (kind === "living" ? rec.categoryId === selected && ix.kindOf(rec.categoryId, rec.subId) === "living" : rec.categoryId === selected && rec.subId === selectedSub)) c = { ...c, rest: c.rest + rec.amount };
     if (!c) {
@@ -1486,7 +1592,7 @@ function openAdd(categoryId, subId, edit) {
       return;
     }
     const after = c.rest - n * sign;
-    el.textContent = `${kind === "special" ? "臨時費 " : ""}${c.name}: ${fmt(c.rest)}${n ? ` → ${fmt(after)}` : ""}`;
+    el.textContent = `${kind === "special" || kind === "fixed" ? `${kindName(kind)} ` : ""}${c.name}: ${fmt(c.rest)}${n ? ` → ${fmt(after)}` : ""}`;
     el.className = `after num ${after < 0 ? "over" : after < c.budget * 0.2 ? "warn" : ""}`;
   };
   bg.addEventListener("click", (e) => e.target === bg && close());
@@ -1498,9 +1604,9 @@ function openAdd(categoryId, subId, edit) {
       update();
     })
   );
-  // 臨時費の費目: この月の予定と使った額（予定が無ければ予定0として残りを出す）
-  const specialLine = () => {
-    const x = s.special.find((v) => v.cid === selected && v.sid === selectedSub);
+  // 固定費・臨時費の費目: この月の予算（予定）と使った額（無ければ0として残りを出す）
+  const subLine = (kind) => {
+    const x = s[kind].find((v) => v.cid === selected && v.sid === selectedSub);
     const plan = x?.plan ?? 0;
     return { name: ix.subName(selected, selectedSub), budget: plan, rest: plan - (x?.spent ?? 0) };
   };
@@ -1741,10 +1847,11 @@ function openAdd(categoryId, subId, edit) {
       const kind = ix.kindOf(selected, selectedSub);
       const after = summarize(state.data);
       if (kind === "invest") toast("投資として記録しました");
-      else if (kind === "special") {
-        const x = after.special.find((v) => v.cid === selected && v.sid === selectedSub);
+      else if (kind === "special" || kind === "fixed") {
+        const x = after[kind].find((v) => v.cid === selected && v.sid === selectedSub);
         const rest = (x?.plan ?? 0) - (x?.spent ?? 0);
-        toast(rest < 0 ? `臨時費として記録しました。${subName()}は今月の予定を${yen(-rest)}超えています` : `臨時費として記録しました。${subName()} 今月の予定の残り${yen(rest)}`, rest < 0 && x?.plan > 0);
+        const [kn, pl] = kind === "fixed" ? ["固定費", "予算"] : ["臨時費", "予定"];
+        toast(rest < 0 ? `${kn}として記録しました。${subName()}は今月の${pl}を${yen(-rest)}超えています` : `${kn}として記録しました。${subName()} 今月の${pl}の残り${yen(rest)}`, rest < 0 && x?.plan > 0);
       } else {
         const c = after.cats.find((x) => x.id === selected);
         if (c) toast(c.rest < 0 ? `⚠️ ${c.name}が予算を${yen(-c.rest)}超えました` : `記録しました。${c.name} 残り${yen(c.rest)}`, c.rest < 0);

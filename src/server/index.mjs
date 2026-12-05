@@ -3,14 +3,14 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { createStore, newId } from "./store.mjs";
 import { randomUUID } from "node:crypto";
-import { DEFAULT_CATEGORIES, DEFAULT_INCOME, MEMBERS } from "./defaults.mjs";
+import { DEFAULT_CATEGORIES, DEFAULT_FIXED, DEFAULT_INCOME, MEMBERS } from "./defaults.mjs";
 import { checkPasscode, issueToken, verifyToken, cardKey, checkCardKey } from "./auth.mjs";
 import { parseCardMail } from "../web/card-mail.mjs";
 import { buildGmailScript } from "./gmail-script.mjs";
 import { createHash } from "node:crypto";
 import { shopKey, findDate, guessCategory } from "../web/receipt-parse.mjs";
 import { readReceiptImage } from "./ocr.mjs";
-import { isPayment, isKind, isAdvanceSub, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, pruneTree, upgradeKinds, KINDS_VERSION, treeIndex, normalizeBudget, splitByKind, budgetTotal } from "../web/categories.mjs";
+import { isPayment, isKind, isAdvanceSub, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, pruneTree, upgradeKinds, KINDS_VERSION, treeIndex, normalizeBudget, splitByKind, budgetTotal, fixedBudgetTotal } from "../web/categories.mjs";
 import { planImport } from "../web/mf-import.mjs";
 
 // AIでのレシート読み取りは月にこの回数まで（1回 約2.5円 → 120回で約300円）
@@ -116,7 +116,7 @@ async function route(event) {
     });
   }
 
-  // 年間: 1〜12月の 収入・生活費・臨時費・投資 の予算と実績。収入はパパにだけ返す
+  // 年間: 1〜12月の 収入・生活費・固定費・臨時費・投資 の予算と実績。収入はパパにだけ返す
   if (method === "GET" && path === "/api/year") {
     const year = /^\d{4}$/.test(q.y ?? "") ? q.y : todayJst().slice(0, 4);
     return json(200, await yearReport(year, me));
@@ -314,8 +314,8 @@ async function route(event) {
     if (!me.admin) throw new HttpError(403, "予算の変更はパパだけができます");
     const month = monthParam(body.month);
     const categories = validateCategories(body.categories);
-
-    await store.putBudget(month, { v: 2, categories, updatedAt: new Date().toISOString(), updatedBy: me.id });
+    const fixed = validateFixed(body.fixed);
+    await store.putBudget(month, { v: 2, categories, ...(fixed ? { fixed } : {}), updatedAt: new Date().toISOString(), updatedBy: me.id });
     return json(200, { month, budget: await store.getBudget(month) });
   }
 
@@ -342,7 +342,8 @@ async function budgetFor(month) {
     return migrated;
   }
   const prev = migrateBudget(await store.getBudget(prevMonth(month)));
-  const created = { v: 2, categories: prev?.categories ?? DEFAULT_CATEGORIES, updatedAt: new Date().toISOString(), copiedFrom: prev ? prevMonth(month) : "default" };
+  const fixed = prev ? prev.fixed : DEFAULT_FIXED; // 固定費の予算を立てる前の月からのコピーには付けない
+  const created = { v: 2, categories: prev?.categories ?? DEFAULT_CATEGORIES, ...(fixed ? { fixed } : {}), updatedAt: new Date().toISOString(), copiedFrom: prev ? prevMonth(month) : "default" };
   await store.putBudget(month, created);
   return created;
 }
@@ -424,6 +425,19 @@ function validateCategories(list) {
     ids.add(id);
     return { id, name, icon: [...String(c.icon ?? "")].slice(0, 2).join(""), group: "living", budget, note: String(c.note ?? "").slice(0, 60) };
   });
+}
+
+// 固定費の予算 { "分類id/費目id": 円 }（無ければ undefined）
+function validateFixed(obj) {
+  if (obj == null) return undefined;
+  if (typeof obj !== "object" || Array.isArray(obj) || Object.keys(obj).length > 100) throw new HttpError(400, "固定費の予算が正しくありません");
+  return Object.fromEntries(
+    Object.entries(obj).map(([key, v]) => {
+      const n = Math.round(Number(v));
+      if (!/^[\w-]+\/.{1,40}$/.test(key) || !Number.isFinite(n) || n < 0 || n > 100_000_000) throw new HttpError(400, "固定費の予算が正しくありません");
+      return [key, n];
+    })
+  );
 }
 
 // ---------------- 分類・費目、臨時費、収入 ----------------
@@ -542,8 +556,8 @@ async function yearReport(year, me) {
       started,
       hasBudget: Boolean(budget),
       // 投資は予算を立てない（実績だけ）
-      budget: { daily, special: specialPlan, invest: 0 },
-      actual: { daily: k.livingTotal, special: k.specialTotal, invest: k.investTotal },
+      budget: { daily, fixed: fixedBudgetTotal(budget), special: specialPlan, invest: 0 },
+      actual: { daily: k.livingTotal, fixed: k.fixedTotal, special: k.specialTotal, invest: k.investTotal },
       count: expenses[i].length,
     };
     if (income) {
@@ -806,6 +820,7 @@ async function runImport(body, me) {
       count: items.length,
       amount: items.reduce((a, e) => a + e.amount, 0),
       living: k.livingTotal,
+      fixed: k.fixedTotal,
       special: k.specialTotal,
       invest: k.investTotal,
       already: items.filter((e) => have.has(e.id)).length,
@@ -977,6 +992,7 @@ function monthReport(month, budget, expenses, day, ix, special) {
     count: expenses.length,
     budget: budget ? Object.fromEntries(budget.categories.map((c) => [c.id, c.budget])) : null,
     ...all,
+    fixed: k.fixed,
     special: k.special,
     specialPlan,
     invest: k.invest,

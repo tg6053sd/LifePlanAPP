@@ -752,3 +752,14 @@ test("固定費: ローン返済は固定費（保存済みの一覧にも1回�
   assert.equal(y.data.months[1].actual.daily, 0);
   assert.equal(y.data.months[1].budget.income, undefined); // 収入はママには出さない
 });
+
+test("よく使う分類は人ごとに3つまで保存でき、知らない分類は外す", async () => {
+  const w = await login("wife");
+  const h = await login("husband");
+  assert.deepEqual((await call("GET", "/api/month", { token: w, q: { m: "2026-12" } })).data.favorites, []);
+  const r = await call("PUT", "/api/favorites", { token: w, body: { cats: ["daily", "nope", "food", "daily", "medical", "clothes"] } });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.data.favorites, ["daily", "food", "medical"]);
+  assert.deepEqual((await call("GET", "/api/month", { token: w, q: { m: "2026-12" } })).data.favorites, ["daily", "food", "medical"]);
+  assert.deepEqual((await call("GET", "/api/month", { token: h, q: { m: "2026-12" } })).data.favorites, []); // パパの分は別
+});

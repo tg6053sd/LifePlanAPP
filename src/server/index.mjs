@@ -98,16 +98,18 @@ async function route(event) {
     const [raw, tree] = await Promise.all([budgetFor(month), loadTree()]); // 古い形の月なら、ここで予算と支出を新しい形に直す
     const ix = treeIndex(tree);
     await moveAdvanceExpenses(month);
-    const [expenses, rules, special, advances, incomes, income] = await Promise.all([
+    const [expenses, rules, special, advances, incomes, income, fav] = await Promise.all([
       store.listExpenses(month),
       store.listRules(),
       specialFor(month.slice(0, 4)),
       store.listRecords(month, PREFIX.advance),
       me.admin ? store.listRecords(month, PREFIX.income) : null, // 収入はママには返さない
       me.admin ? incomeFor(month.slice(0, 4)) : null,
+      store.getDoc("SETTINGS", `FAV#${me.id}`),
     ]);
     return json(200, {
       advances,
+      favorites: (fav?.cats ?? []).filter((id) => ix.activeCat(id)), // 入力画面のよく使う分類（人ごと。未設定は空）
       ...(me.admin ? { incomes, incomeLines: income.lines.map(({ id, name, icon }) => ({ id, name, icon })), cardPending: (await loadQueue()).items.filter((x) => x.status === "pending").length } : {}),
       month,
       me,
@@ -125,6 +127,14 @@ async function route(event) {
   if (method === "GET" && path === "/api/year") {
     const year = /^\d{4}$/.test(q.y ?? "") ? q.y : todayJst().slice(0, 4);
     return json(200, await yearReport(year, me));
+  }
+
+  // 設定: 入力画面のよく使う分類（3つ・大分類）。パパもママも自分の分を変えられる
+  if (method === "PUT" && path === "/api/favorites") {
+    const ix = treeIndex(await loadTree());
+    const cats = [...new Set((Array.isArray(body.cats) ? body.cats : []).map(String))].filter((id) => ix.activeCat(id)).slice(0, 3);
+    await store.putDoc("SETTINGS", `FAV#${me.id}`, { cats, updatedAt: new Date().toISOString() });
+    return json(200, { favorites: cats });
   }
 
   // 設定: 分類・費目（名前・区分・追加・削除）。パパだけ

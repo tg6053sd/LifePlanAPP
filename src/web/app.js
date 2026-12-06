@@ -162,14 +162,6 @@ function splitKey(key) {
   return i < 0 ? [key, ""] : [key.slice(0, i), key.slice(i + 1)];
 }
 
-function daysLeft(month) {
-  const today = todayJst();
-  const [y, m] = month.split("-").map(Number);
-  const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
-  if (today.slice(0, 7) !== month) return today < month ? last : 0;
-  return last - Number(today.slice(8, 10)) + 1;
-}
-
 // ---------------- 画面 ----------------
 function render() {
   const d = state.data;
@@ -214,8 +206,7 @@ function render() {
     scrollTo(0, 0);
     openSettings("card");
   });
-  app.querySelectorAll("[data-jump]").forEach((b) => b.addEventListener("click", () => document.getElementById(b.dataset.jump)?.scrollIntoView({ behavior: "smooth", block: "start" })));
-  app.querySelectorAll("[data-cat]").forEach((b) => b.addEventListener("click", () => openAdd(b.dataset.cat, b.dataset.sub)));
+  app.querySelectorAll("[data-hist]").forEach((b) => b.addEventListener("click", () => openHistory(b.dataset.hist)));
   app.querySelectorAll("[data-del]").forEach((b) =>
     b.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -260,11 +251,10 @@ function reportLoaded() {
   return state.reportView === "year" ? state.year?.year === state.month.slice(0, 4) : state.report?.month === state.month;
 }
 
+// ホームは生活費だけ（固定費・臨時費・投資と立替は「📊レポート」の「年間」で見る）
 function homeHtml(d) {
   const s = summarize(d);
   const rest = s.livingBudget - s.livingSpent;
-  const left = daysLeft(state.month);
-  const perDay = left > 0 ? Math.max(0, rest) / left : 0;
   const pct = s.livingBudget ? Math.min(100, (s.livingSpent / s.livingBudget) * 100) : 0;
   const lvl = rest < 0 ? "over" : s.livingSpent / s.livingBudget >= 0.8 ? "warn" : "";
   const over = s.living.filter((c) => c.level === "over");
@@ -275,113 +265,20 @@ function homeHtml(d) {
       <div class="big num ${rest < 0 ? "over" : ""}">${rest < 0 ? "−" : ""}${yen(Math.abs(rest))}</div>
       <div class="sub num"><span>使った ${yen(s.livingSpent)}</span><span>予算 ${yen(s.livingBudget)}</span></div>
       <div class="bar ${lvl}"><span style="width:${pct}%"></span></div>
-      ${left > 0 ? `<div class="pace">あと${left}日。1日あたり <strong class="num">${yen(perDay)}</strong> まで使えます</div>` : ""}
     </section>
-    ${kindTilesHtml(s)}
     ${d.cardPending ? `<button class="alert card-pending" data-act="card-review">💳 カード明細が${d.cardPending}件 確認待ちです（同じ明細の入力がないか自動で調べました）›</button>` : ""}
     ${over.length ? `<div class="alert over">⚠️ 予算オーバー: ${over.map((c) => `${esc(c.name)}（${yen(-c.rest)}超え）`).join("、")}</div>` : ""}
     ${warn.length ? `<div class="alert warn">もうすぐ予算: ${warn.map((c) => `${esc(c.name)}（残り${yen(c.rest)}）`).join("、")}</div>` : ""}
-    <section class="card" id="k-living">
-      <h2><span class="kind-dot living"></span>生活費（分類ごとの残り・タップで入力）</h2>
+    <section class="card">
+      <h2>分類ごとの残り（タップで明細）</h2>
       <div class="cats">${s.living.filter((c) => c.budget > 0 || c.spent > 0).map(catHtml).join("")}</div>
-    </section>
-    ${fixedCardHtml(s)}
-    ${specialCardHtml(s)}
-    ${investCardHtml(s)}
-    <p class="muted" style="text-align:center;font-size:13px;margin:0">今月の生活費の予算 ${man(s.livingBudget)}${s.fixedPlan ? `・固定費 ${man(s.fixedPlan)}` : ""}${s.specialPlan ? `・臨時費の予定 ${man(s.specialPlan)}` : ""}</p>`;
-}
-
-// ホームの上の4つの枠: 生活費・固定費・臨時費・投資と立替（タップでその枠へ）
-function kindTilesHtml(s) {
-  const tile = (id, label, main, sub, over) => `<button class="ktile ${id}" data-jump="k-${id}">
-      <span class="kt-label"><span class="kind-dot ${id}"></span>${label}</span>
-      <strong class="num ${over ? "over" : ""}">${yen(main)}</strong>
-      <small class="num muted">${sub}</small>
-    </button>`;
-  const advRest = s.advOut - s.advBack;
-  return `<div class="ktiles">
-    ${tile("living", "生活費", s.livingSpent, `予算 ${yen(s.livingBudget)}`, s.livingSpent > s.livingBudget)}
-    ${tile("fixed", "固定費", s.fixedSpent, s.fixedPlan ? `予算 ${yen(s.fixedPlan)}` : "予算なし", s.fixedPlan > 0 && s.fixedSpent > s.fixedPlan)}
-    ${tile("special", "臨時費", s.specialSpent, s.specialPlan ? `予定 ${yen(s.specialPlan)}` : "予定なし", s.specialSpent > s.specialPlan)}
-    ${tile("invest", "投資・立替", s.investSpent, advRest ? `立替 未精算 ${yen(advRest)}` : "立替 未精算なし", false)}
-  </div>`;
-}
-
-// 費目ごとの予実の行（固定費・臨時費）。planLabel = 「予算」「予定」
-// 固定費は予算どおり払うのがふつうなので、超えたときだけ色を付ける（warn = false）
-function subRowsHtml(items, planLabel, warn = true) {
-  return `<div class="cats">${items
-    .map((x) => {
-      const lvl = x.plan ? (x.spent > x.plan ? "over" : warn && x.spent >= x.plan * 0.8 ? "warn" : "") : x.spent ? "over" : "";
-      const pct = x.plan ? Math.min(100, (x.spent / x.plan) * 100) : x.spent ? 100 : 0;
-      return `<button class="cat" data-cat="${esc(x.cid)}" data-sub="${esc(x.sid)}">
-        <span class="ic">${x.icon}</span>
-        <span class="nm">${esc(x.name)}<span class="sub-name"> ${esc(x.catName)}</span></span>
-        <span class="rest num ${lvl}">${x.plan ? (x.spent > x.plan ? `${yen(x.spent - x.plan)}超え` : `残り${yen(x.plan - x.spent)}`) : `${planLabel}なし`}</span>
-        <div class="bar ${lvl}"><span style="width:${pct}%"></span></div>
-        <span class="meta num"><span>使った ${yen(x.spent)}</span><span>${planLabel} ${yen(x.plan)}</span></span>
-      </button>`;
-    })
-    .join("")}</div>`;
-}
-
-// 固定費（住宅ローン・車のローンなど毎月ほぼ決まった額）: 費目ごとの毎月の予算と払った額
-function fixedCardHtml(s) {
-  if (!s.fixed.length) return "";
-  const over = s.fixedPlan > 0 && s.fixedSpent > s.fixedPlan;
-  return `
-    <section class="card" id="k-fixed">
-      <h2><span class="kind-dot fixed"></span>今月の固定費（ローンなど）</h2>
-      <div class="sp-total num"><span>払った <strong class="${over ? "over" : ""}">${yen(s.fixedSpent)}</strong></span><span class="muted">予算 ${yen(s.fixedPlan)}</span></div>
-      ${subRowsHtml(s.fixed, "予算", false)}
-    </section>`;
-}
-
-// 臨時費（その月特有の出費）: 生活費とは別枠。年間予算のうち、この月に割り当てた分と使った額
-function specialCardHtml(s) {
-  if (!s.special.length) return "";
-  const over = s.specialSpent > s.specialPlan;
-  return `
-    <section class="card" id="k-special">
-      <h2><span class="kind-dot special"></span>今月の臨時費（生活費とは別枠）</h2>
-      <div class="sp-total num"><span>使った <strong class="${over ? "over" : ""}">${yen(s.specialSpent)}</strong></span><span class="muted">予定 ${yen(s.specialPlan)}</span></div>
-      ${subRowsHtml(s.special, "予定")}
-      <p class="muted" style="font-size:12px;margin:8px 0 0">年間でいくら使えるかは「📊レポート」の「年間」で見られます。</p>
-    </section>`;
-}
-
-// 投資（NISA積立など。予算は立てず実績だけ）と立替（収入にも支出にも入らない。立て替えた・戻った・未精算）
-function investCardHtml(s) {
-  if (!s.invest.length && !s.advCount) return "";
-  const advRest = s.advOut - s.advBack;
-  return `
-    <section class="card" id="k-invest">
-      <h2><span class="kind-dot invest"></span>今月の投資・立替</h2>
-      <div class="sp-total num"><span>投資 <strong>${yen(s.investSpent)}</strong></span></div>
-      ${s.invest.length
-        ? `<div class="cats">${s.invest
-            .map((x) => `<button class="cat flat" data-cat="${esc(x.cid)}" data-sub="${esc(x.sid)}">
-              <span class="ic">${x.icon}</span>
-              <span class="nm">${esc(x.name)}<span class="sub-name"> ${esc(x.catName)}</span></span>
-              <span class="rest num">${yen(x.spent)}</span>
-            </button>`)
-            .join("")}</div>`
-        : `<p class="muted note">今月の投資はまだありません。</p>`}
-      ${s.advCount
-        ? `<div class="adv-sum num">
-            <div><small>🔁 立て替えた</small><strong>${yen(s.advOut)}</strong></div>
-            <div><small>戻った</small><strong>${yen(s.advBack)}</strong></div>
-            <div><small>未精算</small><strong class="${advRest > 0 ? "warn" : ""}">${yen(advRest)}</strong></div>
-          </div>
-          <p class="muted note">立替は収入にも支出にも入りません。明細は「🧾履歴」で見られます。</p>`
-        : ""}
     </section>`;
 }
 
 function catHtml(c) {
   const pct = c.budget ? Math.min(100, (c.spent / c.budget) * 100) : c.spent ? 100 : 0;
   return `
-    <button class="cat" data-cat="${c.id}">
+    <button class="cat" data-hist="${c.id}">
       <span class="ic">${c.icon}</span>
       <span class="nm">${esc(c.name)}</span>
       <span class="rest num ${c.level}">${c.rest < 0 ? `${yen(-c.rest)}超え` : `残り${yen(c.rest)}`}</span>
@@ -995,7 +892,7 @@ function yearHtml(d) {
 // 月の予算・臨時費（年間予算を月別に）・収入（パパだけ）・分類と費目（パパだけ）。
 // 編集中の内容は state.draft に持ち、「保存」を押すまでサーバーには送らない
 function settingViews(d) {
-  return [["budget", "月の予算"], ["special", "臨時費"], ...(d.me.admin ? [["income", "収入"], ["tree", "分類・費目"], ["card", `カード明細${d.cardPending ? `(${d.cardPending})` : ""}`], ["import", "取り込み"]] : [])];
+  return [["budget", "月の予算"], ["special", "臨時費"], ["fav", "よく使う分類"], ...(d.me.admin ? [["income", "収入"], ["tree", "分類・費目"], ["card", `カード明細${d.cardPending ? `(${d.cardPending})` : ""}`], ["import", "取り込み"]] : [])];
 }
 
 function openSettings(view) {
@@ -1005,7 +902,7 @@ function openSettings(view) {
 }
 
 function draftKey(view) {
-  return `${view}:${view === "budget" ? state.month : view === "tree" ? "" : state.month.slice(0, 4)}`;
+  return `${view}:${view === "budget" ? state.month : view === "tree" || view === "fav" ? "" : state.month.slice(0, 4)}`;
 }
 
 // 編集用のコピーを作る（収入はサーバーから読む）
@@ -1017,6 +914,7 @@ function ensureDraft(d) {
   if (view === "import") return true; // 取り込みは state.imp を使う（月を変えても選んだファイルは残す）
   if (view === "budget") state.draft = { key, data: { lines: structuredClone(d.budget.categories), fixed: { ...(d.budget.fixed ?? {}) } } };
   else if (view === "special") state.draft = { key, data: { plan: structuredClone(d.special.plan), notes: structuredClone(d.special.notes ?? {}) } };
+  else if (view === "fav") state.draft = { key, data: favoriteCats() };
   else if (view === "tree") state.draft = { key, data: d.tree.cats.filter((c) => !c.deleted).map((c) => ({ ...c, subs: c.subs.filter((x) => !x.deleted).map((x) => ({ ...x })) })) };
   else if (view === "income") {
     if (state.draft?.loading === key) return false;
@@ -1045,13 +943,25 @@ function settingsHtml(d) {
   const ready = ensureDraft(d);
   const body = !ready
     ? `<section class="card"><p class="empty">読み込み中…</p></section>`
-    : { budget: budgetForm, special: specialForm, income: incomeForm, tree: treeForm, card: cardReviewForm, import: importForm }[state.setView](d);
+    : { budget: budgetForm, special: specialForm, fav: favForm, income: incomeForm, tree: treeForm, card: cardReviewForm, import: importForm }[state.setView](d);
   return `${seg}${body}<button class="ghost" id="logout">ログアウト</button>`;
 }
 
 const numVal = (v) => Number(String(v).replace(/[^\d]/g, "") || 0);
 const saveRow = (d, label, id) =>
   d.me.admin ? `<button class="primary" id="${id}">${label}</button>` : `<p class="muted" style="font-size:13px;margin:0">変更はパパの画面からできます。</p>`;
+
+// よく使う分類: 支出の入力画面の1行目に並ぶ3つ（大分類）。パパ・ママそれぞれ自分の分を選ぶ
+function favForm(d) {
+  const picks = state.draft.data;
+  const opts = (sel) => ix.cats.map((c) => `<option value="${esc(c.id)}" ${c.id === sel ? "selected" : ""}>${c.icon} ${esc(c.name)}</option>`).join("");
+  return `<section class="card">
+    <h2>入力画面のよく使う分類（${esc(d.me.name)}）</h2>
+    <p class="muted" style="font-size:13px;margin:0 0 10px">支出を入れる画面の1行目に、ここで選んだ3つと「他の費目」が並びます。</p>
+    <div class="fav-rows">${[0, 1, 2].map((i) => `<label><span>${i + 1}つ目</span><select data-fav="${i}">${opts(picks[i])}</select></label>`).join("")}</div>
+    <button class="primary" id="save-fav" style="margin-top:12px">保存する</button>
+  </section>`;
+}
 
 // 月の予算: 生活費は分類ごと（名前は「分類・費目」で変える）、固定費は費目ごと（区分が「固定費」の費目）
 function budgetForm(d) {
@@ -1555,6 +1465,14 @@ function bindSettings() {
     $("#save-budget")?.addEventListener("click", () => saveSetting("/api/budget", { month: state.month, categories: D.lines, fixed: D.fixed }, "予算を保存しました"));
   }
 
+  if (state.setView === "fav") {
+    on("[data-fav]", "change", (el) => (D[Number(el.dataset.fav)] = el.value));
+    $("#save-fav")?.addEventListener("click", () => {
+      if (new Set(D).size < D.length) return toast("同じ分類が2つあります。別の分類を選んでください", true);
+      saveSetting("/api/favorites", { cats: D }, "よく使う分類を保存しました");
+    });
+  }
+
   if (state.setView === "special") {
     const total = (key) => (D.plan[key] ?? []).reduce((a, v) => a + v, 0);
     on("[data-sp]", "input", (el) => {
@@ -1671,7 +1589,82 @@ function openEdit(type, id) {
   if (rec) openAdd(rec.categoryId, rec.subId, { type, rec });
 }
 
+// ---------------- 分類の明細（ホームの分類をタップ） ----------------
+// その月の生活費の支出を 費目（小分類）ごと → 日付の新しい順 に並べる。行をタップすると直せる
+function openHistory(cid) {
+  const c = ix.cat(cid);
+  if (!c) return;
+  const line = summarize(state.data).living.find((l) => l.id === cid);
+  const names = Object.fromEntries(state.data.members.map((m) => [m.id, m.name]));
+  const list = state.data.expenses.filter((e) => e.categoryId === cid && ix.kindOf(e.categoryId, e.subId) === "living");
+  const order = (c.subs ?? []).map((x) => x.id);
+  const groups = {};
+  for (const e of list) (groups[e.subId ?? ""] ??= []).push(e);
+  const pos = (sid) => (order.indexOf(sid) < 0 ? 999 : order.indexOf(sid));
+  const subs = Object.keys(groups).sort((a, b) => pos(a) - pos(b));
+  const byDate = (a, b) => (a.date === b.date ? (a.createdAt < b.createdAt ? 1 : -1) : a.date < b.date ? 1 : -1);
+  const sum = (arr) => arr.reduce((a, e) => a + e.amount, 0);
+  const row = (e) => {
+    const dt = new Date(`${e.date}T00:00:00+09:00`);
+    const pay = paymentOf(e.payment);
+    return `<div class="exp hist-row" data-hedit="${esc(e.id)}" role="button" tabindex="0" aria-label="直す">
+      <span class="h-date num">${dt.getMonth() + 1}/${dt.getDate()}<small>${"日月火水木金土"[dt.getDay()]}</small></span>
+      <div class="t"><div>${esc(e.memo) || `<span class="muted">メモなし</span>`}</div><div>${e.src === "card" ? "💳自動" : pay ? `${pay.icon}${esc(pay.name)}` : ""} ${esc(names[e.by] ?? "")}</div></div>
+      <span class="amt num">${yen(e.amount)}</span>
+    </div>`;
+  };
+  const bg = document.createElement("div");
+  bg.className = "sheet-bg";
+  bg.innerHTML = `
+    <div class="sheet hist-sheet" role="dialog" aria-label="${esc(c.name)}の明細">
+      <div class="sheet-head"><button class="ghost" data-close>閉じる</button><strong>${c.icon} ${esc(c.name)}</strong><span></span></div>
+      ${line ? `<div class="sub num hist-sum"><span>使った <strong>${yen(line.spent)}</strong></span><span class="${line.level}">${line.rest < 0 ? `${yen(-line.rest)}超え` : `残り${yen(line.rest)}`}</span><span class="muted">予算 ${yen(line.budget)}</span></div>` : ""}
+      <div class="hist-list">${subs.length
+        ? subs
+            .map((sid) => {
+              const arr = groups[sid].sort(byDate);
+              return `<div class="hist-sub"><span>${esc(ix.subName(cid, sid) || c.name)}</span><span class="num muted">${arr.length}件 ${yen(sum(arr))}</span></div>${arr.map(row).join("")}`;
+            })
+            .join("")
+        : `<p class="empty">今月の${esc(c.name)}の支出はまだありません</p>`}</div>
+      <button class="primary" id="hist-add">＋ ${esc(c.name)}の支出を入れる</button>
+    </div>`;
+  document.body.append(bg);
+  const close = () => bg.remove();
+  bg.addEventListener("click", (e) => e.target === bg && close());
+  $("[data-close]", bg).addEventListener("click", close);
+  $("#hist-add", bg).addEventListener("click", () => {
+    close();
+    openAdd(cid);
+  });
+  bg.querySelectorAll("[data-hedit]").forEach((el) => {
+    const open = () => {
+      close();
+      openEdit("expense", el.dataset.hedit);
+    };
+    el.addEventListener("click", open);
+    el.addEventListener("keydown", (ev) => (ev.key === "Enter" || ev.key === " ") && (ev.preventDefault(), open()));
+  });
+}
+
 // ---------------- 入力シート ----------------
+// よく使う分類（3つ）: 設定で選んだもの（人ごと）。未設定なら、この端末と今月の入力で多い分類
+function favoriteCats() {
+  const fav = (state.data.favorites ?? []).filter((id) => ix.activeCat(id));
+  if (fav.length) {
+    for (const c of ix.cats) if (fav.length < 3 && !fav.includes(c.id)) fav.push(c.id);
+    return fav.slice(0, 3);
+  }
+  let counts = {};
+  try { counts = JSON.parse(load("quickCounts") || "{}"); } catch { counts = {}; }
+  const byCat = {};
+  for (const [k, n] of Object.entries(counts)) byCat[k.split("/")[0]] = (byCat[k.split("/")[0]] ?? 0) + n;
+  for (const e of state.data.expenses) byCat[e.categoryId] = (byCat[e.categoryId] ?? 0) + 0.5;
+  ["food", "daily", "clothes"].forEach((id, i) => (byCat[id] = (byCat[id] ?? 0) + (3 - i) / 100));
+  const top = Object.entries(byCat).filter(([id]) => ix.activeCat(id)).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([id]) => id);
+  for (const c of ix.cats) if (top.length < 3 && !top.includes(c.id)) top.push(c.id);
+  return top;
+}
 // よく使う費目（ワンタップで選べるボタン）。この端末で記録した回数＋今月の夫婦の入力で多い順に7つ、並びは設定の順で固定
 const QUICK_DEFAULTS = ["food/食料品", "food/外食", "food/その他食費", "daily/日用品", "daily/子育て用品", "transport/電車", "clothes/衣服", "medical/医療費"];
 function quickPicks(extra) {
@@ -1755,17 +1748,14 @@ function openAdd(categoryId, subId, edit) {
         <div class="after num" id="after"></div>
       </div>
       <div class="q-title" id="q-title">何に使いましたか？</div>
-      <div class="quick-grid" id="quick" role="radiogroup" aria-label="費目"></div>
+      <div class="quick-grid" id="quick" aria-label="費目"></div>
+      <div class="subs-acc" id="subs"></div>
       <div class="opt-row">
         <button type="button" class="opt" id="opt-pay" aria-expanded="false"></button>
-        <button type="button" class="opt" id="opt-date" aria-expanded="false"></button>
+        <label class="opt opt-date"><span id="date-label"></span><input type="date" id="date" value="${defaultDate}" aria-label="日付"></label>
         <button type="button" class="opt" id="opt-memo" aria-expanded="false"></button>
       </div>
       <div class="pay-row" id="pay-row" role="radiogroup" aria-label="支払方法" hidden>${PAYMENTS.map((p) => `<button type="button" data-pay="${p.id}" aria-pressed="${p.id === payment}" title="${esc(p.label)}">${p.icon}<br>${esc(p.name)}</button>`).join("")}</div>
-      <div class="row2" id="date-row" hidden>
-        <label for="date" class="muted">日付</label>
-        <input type="date" id="date" value="${defaultDate}">
-      </div>
       <div class="memo-row" id="memo-row" hidden>
         <input type="text" id="memo" placeholder="メモ・お店（なくてもOK）" maxlength="100" enterkeyhint="done" value="${esc(rec?.memo ?? "")}">
         <button type="button" class="memo-clear" id="memo-clear" aria-label="メモを消す" hidden>✕</button>
@@ -1824,9 +1814,15 @@ function openAdd(categoryId, subId, edit) {
     return { name: ix.subName(selected, selectedSub), budget: plan, rest: plan - (x?.spent ?? 0) };
   };
 
-  // よく使う費目のボタン（7つ）＋「ほかの費目」。押すだけで分類と費目が決まる
+  // よく使う分類（3つ・設定で選ぶ）＋「他の費目」を1行に。分類を押すとその費目（小分類）がアコーディオンで開き、もう一度押すと閉じる
+  const OTHER = "__other";
+  let openCat = null; // 開いている分類（OTHER なら「他の費目」の一覧）
+  const subBtns = (c) => `<div class="pick-subs">${c.subs
+    .map((x) => `<button type="button" data-ps="${esc(c.id)}/${esc(x.id)}" aria-pressed="${c.id === selected && x.id === selectedSub}">${esc(x.name)}${x.kind !== "living" ? `<span class="kind-badge ${x.kind}">${kindName(x.kind)}</span>` : ""}</button>`)
+    .join("")}</div>`;
   const renderQuick = () => {
     if (mode === "income") {
+      $("#subs", bg).innerHTML = "";
       $("#quick", bg).innerHTML = incomeLines
         .map((l) => `<button type="button" data-line="${esc(l.id)}" aria-pressed="${l.id === lineId}"><span class="q-ic">${l.icon || "💰"}</span><span class="q-name">${esc(l.name)}</span></button>`)
         .join("");
@@ -1839,26 +1835,53 @@ function openAdd(categoryId, subId, edit) {
       );
       return;
     }
-    const keys = quickPicks(selected && selectedSub ? `${selected}/${selectedSub}` : null);
+    const favs = favoriteCats();
+    const other = selected && !favs.includes(selected) ? ix.cat(selected) : null;
     $("#quick", bg).innerHTML =
-      keys
-        .map((k) => {
-          const [cid, sid] = k.split("/");
+      favs
+        .map((cid) => {
           const c = ix.cat(cid);
-          const kind = ix.kindOf(cid, sid);
-          return `<button type="button" data-q="${esc(k)}" aria-pressed="${cid === selected && sid === selectedSub}">
-            <span class="q-ic">${c.icon}</span><span class="q-name">${esc(ix.subName(cid, sid))}</span>${kind !== "living" ? `<span class="kind-badge ${kind}">${kindName(kind)}</span>` : ""}</button>`;
+          return `<button type="button" data-fc="${esc(cid)}" aria-pressed="${cid === selected}" aria-expanded="${openCat === cid}">
+            <span class="q-ic">${c.icon}</span><span class="q-name">${esc(c.name)}</span>${cid === selected && selectedSub && selectedSub !== c.name ? `<span class="q-sub">${esc(ix.subName(cid, selectedSub))}</span>` : ""}</button>`;
         })
-        .join("") + `<button type="button" class="q-more" id="q-more"><span class="q-ic">🔍</span><span class="q-name">ほかの費目</span></button>`;
-    $("#quick", bg).querySelectorAll("[data-q]").forEach((b) =>
+        .join("") +
+      `<button type="button" class="q-more" data-fc="${OTHER}" aria-pressed="${Boolean(other)}" aria-expanded="${openCat === OTHER}">${other
+        ? `<span class="q-ic">${other.icon}</span><span class="q-name">${esc(other.name)}</span><span class="q-sub">${esc(ix.subName(other.id, selectedSub))}</span>`
+        : `<span class="q-ic">🔍</span><span class="q-name">他の費目</span>`}</button>`;
+    // アコーディオン: よく使う分類なら費目を、「他の費目」なら残りの分類を（分類を押すと費目が開く）
+    const acc = $("#subs", bg);
+    if (openCat === OTHER) {
+      acc.innerHTML = ix.cats
+        .filter((c) => !favs.includes(c.id))
+        .map((c) => `<details ${c.id === selected ? "open" : ""}><summary><span class="q-ic">${c.icon}</span>${esc(c.name)}${c.id === selected ? `<span class="q-sub">${esc(ix.subName(c.id, selectedSub))}</span>` : ""}</summary>${subBtns(c)}</details>`)
+        .join("");
+      // 1つ開いたら他は閉じる（長くならないように）
+      acc.querySelectorAll("details").forEach((d) => d.addEventListener("toggle", () => d.open && acc.querySelectorAll("details").forEach((o) => o !== d && (o.open = false))));
+    } else if (openCat && ix.activeCat(openCat)) acc.innerHTML = subBtns(ix.activeCat(openCat));
+    else acc.innerHTML = "";
+    acc.hidden = !acc.innerHTML;
+    $("#quick", bg).querySelectorAll("[data-fc]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const cid = b.dataset.fc;
+        if (openCat === cid) openCat = null; // 開いていたら閉じる
+        else {
+          openCat = cid;
+          if (cid !== OTHER && cid !== selected) {
+            userPicked = true;
+            return pick(cid); // 分類を押しただけでも、その分類のいつもの費目で記録できる
+          }
+        }
+        renderQuick();
+      })
+    );
+    acc.querySelectorAll("[data-ps]").forEach((b) =>
       b.addEventListener("click", () => {
         userPicked = true;
-        const [cid, sid] = b.dataset.q.split("/");
+        const [cid, sid] = b.dataset.ps.split("/");
         pick(cid, sid);
         if (ocrShop || $("#memo", bg).value) status("費目を直しました。次からこのお店はこの費目で入ります");
       })
     );
-    $("#q-more", bg).addEventListener("click", openPicker);
   };
   const pick = (id, sub) => {
     selected = id;
@@ -1867,47 +1890,6 @@ function openAdd(categoryId, subId, edit) {
     if (mode === "expense" && isAdvanceSub(selected, selectedSub)) return setMode("advance");
     renderQuick();
     update();
-  };
-
-  // 「ほかの費目」: 分類を押すとその費目が大きなボタンで並ぶ（MFと同じ2段階）
-  const openPicker = () => {
-    const panel = document.createElement("div");
-    panel.className = "sheet picker";
-    panel.setAttribute("role", "dialog");
-    panel.setAttribute("aria-label", "費目を選ぶ");
-    panel.innerHTML = `
-      <div class="sheet-head"><button class="ghost" data-back>‹ もどる</button><strong>費目を選ぶ</strong><span></span></div>
-      ${ix.cats
-        .map(
-          (c) => `<details ${c.id === selected ? "open" : ""}><summary><span class="q-ic">${c.icon}</span>${esc(c.name)}</summary>
-          <div class="pick-subs">${c.subs
-            .map((x) => `<button type="button" data-ps="${esc(c.id)}/${esc(x.id)}" aria-pressed="${c.id === selected && x.id === selectedSub}">${esc(x.name)}${x.kind !== "living" ? `<span class="kind-badge ${x.kind}">${kindName(x.kind)}</span>` : ""}</button>`)
-            .join("")}</div></details>`
-        )
-        .join("")}`;
-    // 入力シートの代わりに表示し、もどる・選んだら入力シートに戻る
-    const main = $(".add-sheet", bg);
-    main.hidden = true;
-    bg.append(panel);
-    const back = () => {
-      panel.remove();
-      main.style.animation = "none"; // 戻るときは下から出てくる動きをしない
-      main.hidden = false;
-    };
-    panel.querySelector("[data-back]").addEventListener("click", back);
-    // 1つ開いたら他は閉じる（長くならないように）
-    panel.querySelectorAll("details").forEach((d) => d.addEventListener("toggle", () => d.open && panel.querySelectorAll("details").forEach((o) => o !== d && (o.open = false))));
-    panel.querySelectorAll("[data-ps]").forEach((b) =>
-      b.addEventListener("click", () => {
-        userPicked = true;
-        const [cid, sid] = b.dataset.ps.split("/");
-        pick(cid, sid);
-        back();
-        if (ocrShop || $("#memo", bg).value) status("費目を直しました。次からこのお店はこの費目で入ります");
-      })
-    );
-    const open = panel.querySelector("details[open]");
-    if (open) panel.scrollTop = open.offsetTop - 60;
   };
 
   // 支払方法・日付・メモは、ふだんは小さなボタン1列にたたむ（押すと開く）
@@ -1922,11 +1904,17 @@ function openAdd(categoryId, subId, edit) {
     const d = $("#date", bg).value;
     const dt = new Date(`${d}T00:00:00+09:00`);
     const dayLabel = d === todayJst() ? "今日" : d ? `${dt.getMonth() + 1}/${dt.getDate()}` : "日付";
-    $("#opt-date", bg).innerHTML = `📅 ${dayLabel} <small>▾</small>`;
+    $("#date-label", bg).innerHTML = `📅 ${dayLabel} <small>▾</small>`;
     $("#opt-memo", bg).innerHTML = $("#memo", bg).value ? "✏️ メモあり" : "✏️ メモ";
   };
   $("#opt-pay", bg).addEventListener("click", () => toggle("#opt-pay", "#pay-row"));
-  $("#opt-date", bg).addEventListener("click", () => toggle("#opt-date", "#date-row"));
+  // 日付: ボタンそのものが日付の入力欄（押すとすぐカレンダー）。パソコンでは showPicker で開く
+  $("#date", bg).addEventListener("click", (e) => {
+    if (!matchMedia("(pointer: fine)").matches) return; // スマホは押せばそのまま開く
+    try {
+      e.target.showPicker();
+    } catch {}
+  });
   $("#opt-memo", bg).addEventListener("click", () => {
     toggle("#opt-memo", "#memo-row");
     if (!$("#memo-row", bg).hidden) $("#memo", bg).focus();

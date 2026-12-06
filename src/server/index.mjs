@@ -1,7 +1,7 @@
 // Lambda 関数URL 1つで、画面（PWA）と API の両方を返す。
 // API Gateway・S3・CloudFront を使わないので、AWS の「常時無料枠」だけで動く構成。
 import { readFileSync, readdirSync } from "node:fs";
-import { createStore, newId } from "./store.mjs";
+import { createStore, isBusy, newId } from "./store.mjs";
 import { randomUUID } from "node:crypto";
 import { DEFAULT_CATEGORIES, DEFAULT_FIXED, DEFAULT_INCOME, MEMBERS } from "./defaults.mjs";
 import { checkPasscode, issueToken, verifyToken, cardKey, checkCardKey } from "./auth.mjs";
@@ -45,6 +45,8 @@ export async function handler(event) {
   } catch (err) {
     if (err instanceof HttpError) return json(err.status, { error: err.message, ...err.extra });
     console.error(err);
+    // データベースの読み書きの枠を超えた（取り込みなどでまとめて書いたとき）。少し待てば通る
+    if (isBusy(err)) return json(503, { error: "書き込みが混み合っています。少し待ってからもう一度押してください" });
     return json(500, { error: "サーバーでエラーが起きました" });
   }
 }

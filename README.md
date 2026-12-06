@@ -15,6 +15,7 @@
 - 費目は家計簿Excelの「予実」（2026年1〜10月）で実績のあったものだけ（予算を立てている帰省・車検など・固定資産税は残す）。外した費目は設定画面から足し直せる
 - 支払方法（カード・現金・電子マネー・口座）も記録。前回と同じものが選ばれた状態で開く
 - **レシートで入力**: 写真を撮る（または写真を選ぶ）と、合計金額・日付・店名・支払方法を読み取り、分類と費目も自動で選ぶ
+- **レシートの保存と検索**: 読み込んだレシートの写真を AWS（東京の S3、非公開・暗号化）に保存し、履歴の「🧾 レシートを探す」から店名・品目・期間・金額で探せる。支出の画面からもレシートを開ける（[docs/receipts.md](docs/receipts.md)）
 - **費目の学習**: 分類・費目を直して記録すると、その店名（メモ）を覚え、次から同じ店は直した分類・費目で入る。夫婦で共有
 - **以前のデータの移行**: 1階層だった月を開くと、その月の予算と支出を自動で新しい形に直す（おこづかい → 現金・カード > おこずかい、費目はメモの店名から推測）
 - 履歴の確認と削除
@@ -31,12 +32,12 @@ iPhone（Safari / ホーム画面）
    ▼
 Lambda 関数URL（Node.js 22）… 画面のファイルとAPIを両方返す
    │
-   ▼
-DynamoDB（1テーブル）
+   ├─▶ DynamoDB（1テーブル）
+   └─▶ S3（レシートの写真。非公開・暗号化。画面には15分だけ有効なURLで表示）
 ```
 
-- API Gateway・S3・CloudFront を使わず、AWSの常時無料枠に収まる構成です（費用は [docs/setup-iphone.md](docs/setup-iphone.md#費用の目安月)）
-- レシートの読み取りは **AI（Amazon Bedrock の Claude、日本国内だけで処理する jp. 推論プロファイル、Converse API）** で行います。東京で使える Sonnet 系があればそれを、無ければ Claude Haiku 4.5 を使います。写真は読み取りに使うだけで保存しません。1枚約0.5〜2円、月120回まで（`infra/app.yaml` の `OCR_MONTHLY_LIMIT`）
+- API Gateway・CloudFront を使わず、AWSの常時無料枠に収まる構成です（S3 はレシートの写真の保存だけ）（費用は [docs/setup-iphone.md](docs/setup-iphone.md#費用の目安月)）
+- レシートの読み取りは **AI（Amazon Bedrock の Claude、日本国内だけで処理する jp. 推論プロファイル、Converse API）** で行います。東京で使える Sonnet 系があればそれを、無ければ Claude Haiku 4.5 を使います。品目も読みます。写真は S3 に保存します（[docs/receipts.md](docs/receipts.md)）。1枚約0.5〜2円、月120回まで（`infra/app.yaml` の `OCR_MONTHLY_LIMIT`）
 - AIが使えないとき（上限に達した・通信エラー）は、iPhoneの中での読み取り（[Tesseract.js](https://github.com/naptha/tesseract.js)）に自動で切り替えます（精度は下がります）
 - 費目の判定は「夫婦が直して覚えた店名」→「AIの判断」→「よくある店・言葉の一覧」（`src/web/receipt-parse.mjs`）の順。覚えた内容は DynamoDB の `PK=RULES` に保存
 - ログインは夫婦共通の合言葉。端末に180日有効のトークンを保存します

@@ -117,7 +117,7 @@ test("費目を選んで記録すると、メモの店名と費目を覚える�
 test("レシートをAIで読む（モデルへの依頼内容・結果の検査・失敗時・月の回数上限）", async () => {
   const t = await login("wife");
   let sent;
-  let reply = { total: 1399, date: "2026-11-28", store: "ライフ 流山おおたかの森店", category: "food/食料品", payment: "card" };
+  let reply = { total: 1399, date: "2026-11-28", store: "ライフ 流山おおたかの森店", category: "food/食料品", payment: "card", items: [{ name: "牛乳", price: 238 }] };
   setOcrClientForTest({
     messages: {
       create: async (req) => {
@@ -130,7 +130,10 @@ test("レシートをAIで読む（モデルへの依頼内容・結果の検査
   const body = { image: Buffer.from("fake-jpeg").toString("base64"), mediaType: "image/jpeg" };
   const r = await call("POST", "/api/receipt", { token: t, body });
   assert.equal(r.status, 200);
-  assert.deepEqual(r.data, { total: 1399, date: "2026-11-28", shop: "ライフ 流山おおたかの森店", categoryId: "food", subId: "食料品", payment: "card", ai: true, model: "converse:ap-northeast-1/jp.anthropic.claude-haiku-4-5-20251001-v1:0" });
+  assert.match(r.data.receiptId, /^\d{8}-[0-9a-f]{8}$/);
+  const { receiptId: _id, ...read } = r.data;
+  assert.deepEqual(read, { total: 1399, date: "2026-11-28", shop: "ライフ 流山おおたかの森店", categoryId: "food", subId: "食料品", payment: "card", items: [{ name: "牛乳", price: 238 }], ai: true, model: "converse:ap-northeast-1/jp.anthropic.claude-haiku-4-5-20251001-v1:0" });
+  assert.equal(sent.output_config.format.schema.required.includes("items"), true);
   assert.equal(sent.model, "jp.anthropic.claude-haiku-4-5-20251001-v1:0");
   assert.equal(sent.messages[0].content[0].source.data, body.image);
   // 費目は生活費の「分類/費目」だけから選ばせる（固定費やATM引き出しは選ばせない）
@@ -140,15 +143,19 @@ test("レシートをAIで読む（モデルへの依頼内容・結果の検査
 
   // おかしな値（未来の日付・存在しない費目・分類に無い費目・負の金額・知らない支払方法）は使わない
   reply = { total: -5, date: "2099-01-01", store: "", category: "food/ガソリン", payment: "bitcoin" };
-  const bad = await call("POST", "/api/receipt", { token: t, body });
-  assert.deepEqual(bad.data, { total: null, date: null, shop: "", categoryId: null, subId: null, payment: null, ai: true, model: "converse:ap-northeast-1/jp.anthropic.claude-haiku-4-5-20251001-v1:0" });
+  const bad = await call("POST", "/api/receipt", { token: t, body: { ...body, save: false } });
+  assert.deepEqual(bad.data, { total: null, date: null, shop: "", categoryId: null, subId: null, payment: null, items: [], ai: true, model: "converse:ap-northeast-1/jp.anthropic.claude-haiku-4-5-20251001-v1:0" });
 
-  // AIの呼び出しが失敗したら 502（画面はiPhone内の読み取りに切り替える）
+  // AIの呼び出しが失敗したら 502（画面はiPhone内の読み取りに切り替える）。写真は保存済みで、そのidを返す
   reply = null;
-  assert.equal((await call("POST", "/api/receipt", { token: t, body })).status, 502);
+  const failed = await call("POST", "/api/receipt", { token: t, body });
+  assert.equal(failed.status, 502);
+  assert.match(failed.data.receiptId, /^\d{8}-/);
 
-  // 月の上限（テストでは3回）を超えたら断る
-  assert.equal((await call("POST", "/api/receipt", { token: t, body })).status, 429);
+  // 月の上限（テストでは3回）を超えたら断る（写真は保存する）
+  const over = await call("POST", "/api/receipt", { token: t, body });
+  assert.equal(over.status, 429);
+  assert.ok(over.data.receiptId);
   // 写真でないものは断る
   assert.equal((await call("POST", "/api/receipt", { token: t, body: { image: "<script>", mediaType: "image/jpeg" } })).status, 400);
 });
@@ -180,7 +187,7 @@ test("モデルIDが無い(404)ときは次の候補を試し、通ったもの�
 test("Converse API の返答から JSON を取り出す（前後の文章や「1,399円」の形も許す）", async () => {
   const { parseLooseJson } = await import("../src/server/ocr.mjs");
   assert.deepEqual(parseLooseJson('読み取り結果です。\n{"total": "1,399円", "date": "2026-11-28", "store": "ライフ", "category": "food/食料品", "payment": "cash"}\n以上'), {
-    total: 1399, date: "2026-11-28", store: "ライフ", category: "food/食料品", payment: "cash",
+    total: 1399, date: "2026-11-28", store: "ライフ", category: "food/食料品", payment: "cash", items: [],
   });
 });
 

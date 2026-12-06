@@ -79,6 +79,10 @@ Resources:
               - Effect: Allow
                 Action: [logs:*]
                 Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/kakeibo-*
+              # レシートの写真用バケット（kakeibo-receipts-<アカウント番号>）の作成・設定。中の写真は読めない（オブジェクトの権限は無し）
+              - Effect: Allow
+                Action: s3:*
+                Resource: !Sub arn:aws:s3:::kakeibo-receipts-${AWS::AccountId}
               - Effect: Allow
                 Action: [iam:GetRole, iam:CreateRole, iam:DeleteRole, iam:PassRole, iam:PutRolePolicy, iam:DeleteRolePolicy, iam:GetRolePolicy, iam:AttachRolePolicy, iam:DetachRolePolicy, iam:TagRole, iam:UntagRole, iam:UpdateAssumeRolePolicy]
                 Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/kakeibo-app-*

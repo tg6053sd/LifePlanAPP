@@ -10,6 +10,7 @@ import { buildGmailScript } from "./gmail-script.mjs";
 import { createHash } from "node:crypto";
 import { shopKey, findDate, guessCategory } from "../web/receipt-parse.mjs";
 import { readReceiptImage } from "./ocr.mjs";
+import { createPhotoStore, normalize, matches, cleanItems } from "./receipts.mjs";
 import { isPayment, isKind, isAdvanceSub, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, pruneTree, upgradeKinds, KINDS_VERSION, treeIndex, normalizeBudget, splitByKind, budgetTotal, fixedBudgetTotal } from "../web/categories.mjs";
 import { planImport } from "../web/mf-import.mjs";
 
@@ -17,6 +18,9 @@ import { planImport } from "../web/mf-import.mjs";
 const OCR_MONTHLY_LIMIT = Number(process.env.OCR_MONTHLY_LIMIT || 120);
 
 const store = createStore();
+// レシートの写真の置き場所（S3）。バケットが無い環境では null（写真は保存せず、読み取りだけ）
+const photos = createPhotoStore();
+export const photosForTest = photos;
 // テスト用: 古い形のデータを直接入れるため
 export const storeForTest = store;
 
@@ -39,7 +43,7 @@ export async function handler(event) {
   try {
     return await route(event);
   } catch (err) {
-    if (err instanceof HttpError) return json(err.status, { error: err.message });
+    if (err instanceof HttpError) return json(err.status, { error: err.message, ...err.extra });
     console.error(err);
     return json(500, { error: "サーバーでエラーが起きました" });
   }
@@ -107,6 +111,7 @@ async function route(event) {
       ...(me.admin ? { incomes, incomeLines: income.lines.map(({ id, name, icon }) => ({ id, name, icon })), cardPending: (await loadQueue()).items.filter((x) => x.status === "pending").length } : {}),
       month,
       me,
+      receipts: Boolean(photos), // レシートの保存・検索が使えるか
       members: Object.values(MEMBERS),
       tree,
       budget: normalizeBudget(raw, ix),
@@ -213,15 +218,19 @@ async function route(event) {
     const entry = await validateEntry(type, body, me);
     if (type === "expense" && isAdvanceSub(entry.categoryId, entry.subId)) (type = "advance"), (entry.dir = "out"); // 立替払いの費目は立替として残す
     const month = entry.date.slice(0, 7);
+    // 読み込んだレシートとつなぐ（収入にはつけない）
+    const receipt = type !== "income" && body.receiptId ? await getReceipt(String(body.receiptId)) : null;
+    const rid = receipt ? { receiptId: receipt.id } : {};
     let saved;
     if (type === "expense") {
       await budgetFor(month); // その月の予算を作っておく（前の月からコピー）
-      saved = await store.addExpense(month, { ...entry, by: me.id });
+      saved = await store.addExpense(month, { ...entry, ...rid, by: me.id });
     } else {
-      saved = { id: newId(), type, ...entry, by: me.id, createdAt: new Date().toISOString() };
+      saved = { id: newId(), type, ...entry, ...rid, by: me.id, createdAt: new Date().toISOString() };
       await store.putRecord(month, PREFIX[type], saved);
       if (type === "income") await bumpIncome(saved.date, saved.lineId, saved.amount, me);
     }
+    if (receipt) await linkReceipt(receipt, { month, type, id: saved.id }, saved, body.shop);
     await learn(type, entry, body.shop, me);
     return json(201, { month, type, expense: saved });
   }
@@ -242,22 +251,31 @@ async function route(event) {
     if (old.src === "mf" && month !== fromMonth) throw new HttpError(400, "取り込んだ明細は、同じ月の中でだけ日付を変えられます");
     const { amount, categoryId, subId, payment, memo, date, dir, lineId, type: _t, check: _c, ...keep } = old; // id・createdAt・by・src などは残す
     const saved = { ...keep, ...(type === "expense" ? {} : { type }), ...entry, updatedAt: new Date().toISOString(), updatedBy: me.id };
+    if (type === "income") delete saved.receiptId; // 収入にはレシートをつけない
     if (type === "expense") await budgetFor(month);
     await store.deleteRecord(fromMonth, PREFIX[fromType], old);
     await store.putRecord(month, PREFIX[type], saved);
+    // つながっているレシートの日付・金額・行き先（月・種類）を合わせる
+    const receipt = old.receiptId ? await getReceipt(old.receiptId) : null;
+    if (receipt) await (saved.receiptId ? linkReceipt(receipt, { month, type, id: saved.id }, saved, null) : putReceipt({ ...receipt, entry: null }));
     if (fromType === "income") await bumpIncome(old.date, old.lineId, -old.amount, me);
     if (type === "income") await bumpIncome(saved.date, saved.lineId, saved.amount, me);
     if (categoryId !== entry.categoryId || subId !== entry.subId) await learn(type, entry, null, me); // 費目を直したらお店の費目も覚え直す
     return json(200, { month, type, expense: saved });
   }
 
+  // レシートの写真を読む。写真は先に S3 に保存し（AIで読めなくても残す）、読んだ日付・店名・金額・品目と一緒に記録する
   if (method === "POST" && path === "/api/receipt") {
     const image = String(body.image ?? "");
     const mediaType = ["image/jpeg", "image/png", "image/webp"].includes(body.mediaType) ? body.mediaType : null;
     if (!mediaType || !image || image.length > 4_500_000 || !/^[A-Za-z0-9+/=]+$/.test(image)) throw new HttpError(400, "写真が読み込めませんでした");
+    const thumb = typeof body.thumb === "string" && body.thumb.length <= 400_000 && /^[A-Za-z0-9+/=]+$/.test(body.thumb) ? body.thumb : null;
     const today = todayJst();
+    // body.save === false は、デプロイ時の見本レシートでの確認用（保存しない）
+    const receipt = photos && body.save !== false ? await saveReceiptPhoto({ image, mediaType, thumb, today, me }) : null;
+    const extra = receipt ? { receiptId: receipt.id } : {};
     if (!(await store.countOcr(today.slice(0, 7), OCR_MONTHLY_LIMIT)))
-      throw new HttpError(429, `今月のAI読み取り回数（${OCR_MONTHLY_LIMIT}回）を使い切りました。iPhoneの中での読み取りに切り替えます`);
+      throw new HttpError(429, `今月のAI読み取り回数（${OCR_MONTHLY_LIMIT}回）を使い切りました。iPhoneの中での読み取りに切り替えます`, extra);
     const ix = treeIndex(await loadTree());
     // AIには「分類/費目」の組から選ばせる（今ある分類・費目のうち、投資の費目以外）
     const categories = ix.cats.map((c) => ({ ...c, subs: c.subs.filter((x) => x.kind !== "invest") })).filter((c) => c.subs.length);
@@ -267,7 +285,7 @@ async function route(event) {
     } catch (err) {
       console.error("receipt ocr failed", err?.status, err?.name, err?.message);
       // 原因が分かるよう、種類だけ画面に出す（403=権限、404=モデル、408/タイムアウト など）
-      throw new HttpError(502, `AIでの読み取りに失敗しました（${err?.status ?? err?.name ?? "不明"}）`);
+      throw new HttpError(502, `AIでの読み取りに失敗しました（${err?.status ?? err?.name ?? "不明"}）`, extra);
     }
     const total = Number.isInteger(r.total) && r.total > 0 && r.total < 10_000_000 ? r.total : null;
     const date = /^\d{4}-\d{2}-\d{2}$/.test(r.date ?? "") ? findDate([r.date], today) : null;
@@ -275,7 +293,28 @@ async function route(event) {
     const [catId, sub] = splitKey(String(r.category ?? ""));
     const ok = categories.some((c) => c.id === catId && c.subs.some((x) => x.id === sub));
     const payment = isPayment(r.payment) ? r.payment : null;
-    return json(200, { total, date, shop, categoryId: ok ? catId : null, subId: ok ? sub : null, payment, ai: true, model: r.model });
+    const items = cleanItems(r.items);
+    const read = { total, date, shop, categoryId: ok ? catId : null, subId: ok ? sub : null, payment };
+    if (receipt) await putReceipt({ ...receipt, date: date ?? "", total, store: shop, items, categoryId: read.categoryId, subId: read.subId, payment, model: r.model });
+    return json(200, { ...read, items, ai: true, model: r.model, ...extra });
+  }
+
+  // レシートを探す: q=言葉（店名・品目・メモ。空白区切りはすべてを含む）、from/to=日付（YYYY-MM-DD）、min/max=金額
+  if (method === "GET" && path === "/api/receipts") {
+    if (!photos) throw new HttpError(503, "レシートの保存はまだ準備中です");
+    return json(200, await searchReceipts(q));
+  }
+
+  const rcpt = path.match(/^\/api\/receipts\/([\w-]+)$/);
+  if (rcpt && (method === "GET" || method === "DELETE")) {
+    if (!photos) throw new HttpError(503, "レシートの保存はまだ準備中です");
+    const r = await getReceipt(rcpt[1]);
+    if (!r) throw new HttpError(404, "レシートが見つかりません");
+    if (method === "GET") return json(200, { receipt: { ...receiptView(r), items: r.items ?? [] }, imageUrl: await photos.url(r.key) });
+    await photos.remove([r.key, r.thumbKey].filter(Boolean));
+    await store.deleteDoc(rcptPk(r.id), rcptSk(r.id));
+    if (r.entry) await detachFromEntry(r.entry, r.id);
+    return json(200, { ok: true });
   }
 
   const del = path.match(/^\/api\/expenses\/([\w-]+)$/);
@@ -283,13 +322,16 @@ async function route(event) {
     const type = entryType(q.t);
     const month = monthParam(q.m);
     if (type === "expense") {
+      const old = (await store.listExpenses(month)).find((x) => x.id === del[1]);
       const ok = await store.deleteExpense(month, del[1]);
+      if (ok && old?.receiptId) await unlinkReceipt(old.receiptId); // レシートの写真は残す（検索から開ける）
       return ok ? json(200, { ok }) : json(404, { error: "見つかりません" });
     }
     if (type === "income" && !me.admin) throw new HttpError(403, "収入はパパだけが扱えます");
     const old = (await store.listRecords(month, PREFIX[type])).find((x) => x.id === del[1]);
     if (!old) return json(404, { error: "見つかりません" });
     await store.deleteRecord(month, PREFIX[type], old);
+    if (old.receiptId) await unlinkReceipt(old.receiptId);
     if (type === "income") await bumpIncome(old.date, old.lineId, -old.amount, me);
     return json(200, { ok: true });
   }
@@ -346,6 +388,100 @@ async function budgetFor(month) {
   const created = { v: 2, categories: prev?.categories ?? DEFAULT_CATEGORIES, ...(fixed ? { fixed } : {}), updatedAt: new Date().toISOString(), copiedFrom: prev ? prevMonth(month) : "default" };
   await store.putBudget(month, created);
   return created;
+}
+
+// ---------------- レシートの保存と検索 ----------------
+// id は「読み込んだ日-ランダム8文字」（例 20261206-1a2b3c4d）。記録は PK=RCPT#<読み込んだ年>、写真は S3 の receipts/<年>/<月>/<id>.jpg
+const RECEIPT_ID = /^\d{8}-[0-9a-f]{8}$/;
+const rcptPk = (id) => `RCPT#${id.slice(0, 4)}`;
+const rcptSk = (id) => `R#${id}`;
+const RECEIPTS_SINCE = 2026; // レシートの保存を始めた年
+async function getReceipt(id) {
+  return RECEIPT_ID.test(id ?? "") ? store.getDoc(rcptPk(id), rcptSk(id)) : null;
+}
+async function putReceipt(r) {
+  await store.putDoc(rcptPk(r.id), rcptSk(r.id), { ...r, updatedAt: new Date().toISOString() });
+}
+
+async function saveReceiptPhoto({ image, mediaType, thumb, today, me }) {
+  const id = `${today.replace(/-/g, "")}-${randomUUID().slice(0, 8)}`;
+  const dir = `receipts/${today.slice(0, 4)}/${today.slice(5, 7)}`;
+  const ext = mediaType.split("/")[1].replace("jpeg", "jpg");
+  const key = `${dir}/${id}.${ext}`;
+  const thumbKey = thumb ? `${dir}/${id}.thumb.jpg` : null;
+  await photos.put(key, Buffer.from(image, "base64"), mediaType);
+  if (thumbKey) await photos.put(thumbKey, Buffer.from(thumb, "base64"), "image/jpeg");
+  const r = { id, key, thumbKey, mediaType, by: me.id, uploadedAt: new Date().toISOString(), date: "", total: null, store: "", items: [], entry: null };
+  await putReceipt(r);
+  return r;
+}
+
+// 支出（立替）に記録したら、レシートにも確定した日付・金額・費目と、どの記録かを残す
+async function linkReceipt(receipt, entry, saved, shop) {
+  await putReceipt({
+    ...receipt,
+    date: saved.date,
+    total: Math.abs(saved.amount),
+    store: receipt.store || String(shop ?? "").trim().slice(0, 40) || saved.memo || "",
+    memo: saved.memo ?? "",
+    categoryId: saved.categoryId ?? null,
+    subId: saved.subId ?? null,
+    payment: saved.payment ?? null,
+    entry,
+  });
+}
+
+async function unlinkReceipt(id) {
+  const r = await getReceipt(id);
+  if (r) await putReceipt({ ...r, entry: null });
+}
+
+// レシートを消したとき、つながっている記録から receiptId を外す
+async function detachFromEntry({ month, type, id }, receiptId) {
+  if (!PREFIX[type]) return;
+  const e = (await store.listRecords(month, PREFIX[type])).find((x) => x.id === id);
+  if (!e || e.receiptId !== receiptId) return;
+  const { receiptId: _r, ...rest } = e;
+  await store.putRecord(month, PREFIX[type], rest);
+}
+
+const receiptView = (r) => ({
+  id: r.id,
+  date: r.date || r.uploadedAt.slice(0, 10),
+  total: r.total ?? null,
+  store: r.store ?? "",
+  memo: r.memo ?? "",
+  categoryId: r.categoryId ?? null,
+  subId: r.subId ?? null,
+  payment: r.payment ?? null,
+  by: r.by,
+  uploadedAt: r.uploadedAt,
+  itemCount: r.items?.length ?? 0,
+  entry: r.entry ?? null,
+});
+
+async function searchReceipts(q) {
+  const day = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(v ?? "") ? v : null);
+  const yen = (v) => (v != null && v !== "" && Number.isFinite(Number(v)) ? Math.round(Number(v)) : null);
+  const words = String(q.q ?? "").split(/[\s\u3000]+/).map(normalize).filter(Boolean).slice(0, 5);
+  const cond = { words, from: day(q.from), to: day(q.to), min: yen(q.min), max: yen(q.max) };
+  // 読み込んだ年ごとに記録があるので、探す期間の始まりの年から今年までを読む
+  const first = Math.max(RECEIPTS_SINCE, Number(cond.from?.slice(0, 4) ?? RECEIPTS_SINCE));
+  const last = Number(todayJst().slice(0, 4));
+  const all = [];
+  for (let y = first; y <= last; y++) all.push(...(await store.listDocs(`RCPT#${y}`, "R#")));
+  const hit = all.filter((r) => matches(r, cond));
+  hit.sort((a, b) => (receiptView(b).date + b.uploadedAt).localeCompare(receiptView(a).date + a.uploadedAt));
+  const LIMIT = 100;
+  const list = await Promise.all(
+    hit.slice(0, LIMIT).map(async (r) => ({
+      ...receiptView(r),
+      // 言葉に合った品目（一覧で「どこが合ったか」を見せる）
+      hits: words.length ? (r.items ?? []).filter((x) => words.some((w) => normalize(x.name).includes(w))).slice(0, 3).map((x) => x.name) : [],
+      thumbUrl: await photos.url(r.thumbKey ?? r.key),
+    }))
+  );
+  return { count: hit.length, total: hit.reduce((a, r) => a + (r.total ?? 0), 0), list, more: hit.length > LIMIT };
 }
 
 // ---------------- 支出・立替・収入の記録 ----------------
@@ -932,9 +1068,10 @@ async function undoIncome(months, me) {
 }
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, extra = {}) {
     super(message);
     this.status = status;
+    this.extra = extra;
   }
 }
 

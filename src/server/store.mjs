@@ -101,25 +101,36 @@ export function memoryStore() {
   };
 }
 
-function dynamoStore(table) {
-  let clientPromise;
+// DynamoDB の読み書きの枠を超えたときのエラー（少し待てば通る）
+const BUSY = new Set(["ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded"]);
+export const isBusy = (err) => err?.busy === true || BUSY.has(err?.name);
+
+// libForTest: テストで DynamoDB の代わりを渡す（{ doc, d }）
+export function dynamoStore(table, libForTest) {
+  let clientPromise = libForTest ? Promise.resolve(libForTest) : undefined;
   const lib = () =>
     (clientPromise ??= (async () => {
       const { DynamoDBClient } = await import("@aws-sdk/client-dynamodb");
       const d = await import("@aws-sdk/lib-dynamodb");
-      return { doc: d.DynamoDBDocumentClient.from(new DynamoDBClient({})), d };
+      // 枠を超えたときは SDK も待って送り直す（既定の3回では、まとめて書く取り込みで足りないことがある）
+      return { doc: d.DynamoDBDocumentClient.from(new DynamoDBClient({ maxAttempts: 6 })), d };
     })());
 
-  // 25件ずつまとめて書く。書ききれなかった分（書き込みの枠を超えたとき）は少し待って書き直す
+  // 25件ずつまとめて書く。書ききれなかった分（書き込みの枠を超えたとき）は少し待って書き直す。
+  // 1件も書けなかったときは BatchWrite がエラー（ProvisionedThroughputExceededException）になるので、それも待って書き直す
   async function batchWrite(requests) {
     const { doc, d } = await lib();
     for (let i = 0; i < requests.length; i += 25) {
       let pending = requests.slice(i, i + 25);
       for (let tries = 0; pending.length; tries++) {
-        if (tries > 8) throw new Error("書き込みが混み合っています。少し待ってからもう一度取り込んでください");
-        if (tries) await new Promise((r) => setTimeout(r, 200 * 2 ** tries));
-        const r = await doc.send(new d.BatchWriteCommand({ RequestItems: { [table]: pending } }));
-        pending = r.UnprocessedItems?.[table] ?? [];
+        if (tries > 8) throw Object.assign(new Error("書き込みが混み合っています。少し待ってからもう一度押してください"), { busy: true });
+        if (tries) await new Promise((r) => setTimeout(r, Math.min(3000, 200 * 2 ** tries)));
+        try {
+          const r = await doc.send(new d.BatchWriteCommand({ RequestItems: { [table]: pending } }));
+          pending = r.UnprocessedItems?.[table] ?? [];
+        } catch (err) {
+          if (!isBusy(err)) throw err;
+        }
       }
     }
   }

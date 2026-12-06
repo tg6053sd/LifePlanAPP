@@ -33,9 +33,10 @@ Resources:
       KeySchema:
         - { AttributeName: PK, KeyType: HASH }
         - { AttributeName: SK, KeyType: RANGE }
-      # 常時無料枠（読み書き各25ユニット）に収まる「プロビジョンド」で小さく確保する
+      # 常時無料枠（読み書き各25ユニット）いっぱいの「プロビジョンド」。5だとMFの1か月分（150件ほど）を
+      # まとめて書いたときに枠を超えて取り込みが止まったので、無料のまま上限の25にする
       BillingMode: PROVISIONED
-      ProvisionedThroughput: { ReadCapacityUnits: 5, WriteCapacityUnits: 5 }
+      ProvisionedThroughput: { ReadCapacityUnits: 25, WriteCapacityUnits: 25 }
 
   # レシートの写真（receipts/<年>/<月>/<id>.jpg）。公開せず、アプリが15分だけ有効なURLを発行して見せる
   ReceiptBucket:
@@ -104,7 +105,8 @@ Resources:
             Version: "2012-10-17"
             Statement:
               - Effect: Allow
-                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:Query, dynamodb:UpdateItem]
+                # BatchWriteItem は取り込み（MFの明細をまとめて書く・取り消す）で使う
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:Query, dynamodb:UpdateItem, dynamodb:BatchWriteItem]
                 Resource: !GetAtt Table.Arn
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]

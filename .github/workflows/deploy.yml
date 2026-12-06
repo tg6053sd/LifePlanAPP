@@ -102,21 +102,39 @@ jobs:
               aws iam delete-role --role-name kakeibo-app-function && echo "残っていたロールを削除しました" || true
             fi
           fi
-          aws cloudformation deploy \
-            --stack-name kakeibo-app \
-            --template-file infra/app.yaml \
-            --capabilities CAPABILITY_NAMED_IAM \
-            --parameter-overrides "Passcode=${{ secrets.APP_PASSCODE }}" \
-            --no-fail-on-empty-changeset \
-          || {
+          deploy() { # $1 = レシートの写真の保存（on / off）
+            aws cloudformation deploy \
+              --stack-name kakeibo-app \
+              --template-file infra/app.yaml \
+              --capabilities CAPABILITY_NAMED_IAM \
+              --parameter-overrides "Passcode=${{ secrets.APP_PASSCODE }}" "ReceiptStore=$1" \
+              --no-fail-on-empty-changeset
+          }
+          why() {
             echo "::group::失敗の理由（CloudFormation のイベント）"
             aws cloudformation describe-stack-events --stack-name kakeibo-app \
               --query "StackEvents[?contains(ResourceStatus, 'FAILED')].[LogicalResourceId, ResourceStatusReason]" --output text | head -20 || true
             CS=$(aws cloudformation list-change-sets --stack-name kakeibo-app --query "Summaries[0].ChangeSetId" --output text 2>/dev/null || true)
             [ -n "$CS" ] && [ "$CS" != "None" ] && aws cloudformation describe-events --change-set-name "$CS" --output text 2>/dev/null | head -20 || true
             echo "::endgroup::"
-            exit 1
           }
+          if deploy on; then
+            echo "レシートの写真の保存: 有効（S3 バケット kakeibo-receipts-…）"
+          else
+            why
+            # 元に戻し終わるまで待つ（戻している途中は次の更新ができない）
+            for i in $(seq 60); do
+              ST=$(aws cloudformation describe-stacks --stack-name kakeibo-app --query "Stacks[0].StackStatus" --output text)
+              case "$ST" in *_IN_PROGRESS) sleep 10 ;; *) break ;; esac
+            done
+            echo "スタックの状態: $ST"
+            # レシート用のバケットをまだ作れていない（デプロイ用ロールに S3 の権限が無い）ときは、写真の保存だけ止めて公開する
+            if aws cloudformation describe-stack-resource --stack-name kakeibo-app --logical-resource-id ReceiptBucket >/dev/null 2>&1; then
+              exit 1
+            fi
+            echo "::warning::レシートの写真用の S3 バケットを作れませんでした。AWS の kakeibo-bootstrap スタックを新しい infra/bootstrap.yaml で更新してから、もう一度 Deploy を実行してください（docs/receipts.md）。今回は写真の保存を止めて公開します"
+            deploy off || { why; exit 1; }
+          fi
 
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
@@ -150,7 +168,7 @@ jobs:
           TOKEN=$(call "$LOGIN" | jq -r '.body | fromjson | .token')
           echo "::add-mask::$TOKEN"
           IMG=$(base64 -w0 test/fixtures/receipt-sample.jpg)
-          EVENT=$(jq -cn --arg t "$TOKEN" --arg img "$IMG" '{rawPath:"/api/receipt",requestContext:{http:{method:"POST"}},headers:{authorization:("Bearer "+$t)},body:({image:$img,mediaType:"image/jpeg"}|tojson)}')
+          EVENT=$(jq -cn --arg t "$TOKEN" --arg img "$IMG" '{rawPath:"/api/receipt",requestContext:{http:{method:"POST"}},headers:{authorization:("Bearer "+$t)},body:({image:$img,mediaType:"image/jpeg",save:false}|tojson)}')
           START=$(($(date +%s) * 1000))
           RES=$(call "$EVENT")
           echo "見本レシートの結果（正解: 1399円・2026-11-28・ライフ 流山おおたかの森店・food/食料品）"

@@ -1,6 +1,6 @@
 // レシートの写真を Claude（Amazon Bedrock）に読ませて、合計金額・日付・店名・費目を返す。
 // 費目は「分類/費目」（マネーフォワードの大項目/中項目）の組で選ばせ、支払方法（カード・現金など）も読む。
-// 写真は保存しない（読み取りに使うだけ）。費用の上限を守るため、月の回数に上限を設ける。
+// 品目（商品名と金額）も読み、あとでレシートを品目で探せるようにする（写真の保存は receipts.mjs）。費用の上限を守るため、月の回数に上限を設ける。
 // 呼び出し先は日本国内（東京 ap-northeast-1・大阪 ap-northeast-3）だけ。米国リージョンは使わない。
 //
 // 試す順番（「モデルが無い・使えない」ときだけ次へ進み、通ったものを覚えて使い続ける）
@@ -71,8 +71,18 @@ const SCHEMA = (choices) => ({
     store: { type: "string", description: "店名（チェーン名＋店舗名。例: ライフ 流山おおたかの森店）。読めなければ空文字" },
     category: { type: "string", enum: [...choices, ""], description: "最も合う「分類/費目」。判断できなければ空文字" },
     payment: { type: "string", enum: [...PAYMENTS.map((p) => p.id), ""], description: "支払方法。読み取れなければ空文字" },
+    items: {
+      type: "array",
+      description: "買った品目（レシートに書かれた順、最大60行）。値引き・小計・税・ポイントの行は入れない",
+      items: {
+        type: "object",
+        properties: { name: { type: "string", description: "商品名（レシートの表記のまま）" }, price: { type: "integer", description: "その行の金額（円）" } },
+        required: ["name", "price"],
+        additionalProperties: false,
+      },
+    },
   },
-  required: ["total", "date", "store", "category", "payment"],
+  required: ["total", "date", "store", "category", "payment", "items"],
   additionalProperties: false,
 });
 
@@ -80,7 +90,8 @@ const SYSTEM =
   "あなたは日本の家計簿アプリのレシート読み取り係です。写真のレシートから、実際に支払った合計金額（税込）、購入日、店名を正確に読み取ります。" +
   "小計・お預り・お釣り・ポイント・税額は合計金額ではありません（「合計」「お買上計」「ご請求額」などの行の金額、またはクレジット・電子マネーでの支払額）。" +
   "かすれた数字は、品目の金額の合計や税額との整合で確かめます。和暦は西暦に直します。店名はレシート上部のロゴや店舗名から読み、住所や電話番号は含めません。" +
-  "レシートでない写真や読めない項目は、空文字または0にします。";
+  "品目は、商品名とその行の金額をレシートの順に読みます（値引き・小計・税・ポイントの行は除く）。" +
+  "レシートでない写真や読めない項目は、空文字または0（品目は空の配列）にします。";
 
 const userText = (categories, today) =>
   `今日は ${today} です。このレシートを読み取ってください。\n` +
@@ -156,7 +167,7 @@ async function readWithMantle(region, model, { image, mediaType, categories, tod
       },
     ],
   });
-  if (response.stop_reason === "refusal") return { total: 0, date: "", store: "", category: "", payment: "" };
+  if (response.stop_reason === "refusal") return { total: 0, date: "", store: "", category: "", payment: "", items: [] };
   const text = response.content.find((b) => b.type === "text")?.text ?? "{}";
   return JSON.parse(text);
 }
@@ -169,14 +180,14 @@ async function readWithConverse(region, model, { image, mediaType, categories, t
   const res = await c.send(
     new ConverseCommand({
       modelId: model,
-      system: [{ text: `${SYSTEM}\n答えは次の形のJSONだけで返してください: {"total": 整数, "date": "YYYY-MM-DD または空文字", "store": "店名または空文字", "category": "分類/費目 または空文字", "payment": "card・cash・emoney・bank または空文字"}` }],
+      system: [{ text: `${SYSTEM}\n答えは次の形のJSONだけで返してください: {"total": 整数, "date": "YYYY-MM-DD または空文字", "store": "店名または空文字", "category": "分類/費目 または空文字", "payment": "card・cash・emoney・bank または空文字", "items": [{"name": "商品名", "price": 整数}]}` }],
       messages: [
         {
           role: "user",
           content: [{ image: { format, source: { bytes: Buffer.from(image, "base64") } } }, { text: userText(categories, today) }],
         },
       ],
-      inferenceConfig: { maxTokens: 1024 },
+      inferenceConfig: { maxTokens: 3000 }, // 品目の多いレシートでも途中で切れないように
     })
   );
   const text = (res.output?.message?.content ?? []).map((b) => b.text ?? "").join("");
@@ -187,7 +198,8 @@ export function parseLooseJson(text) {
   const json = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
   const r = JSON.parse(json || "{}");
   const total = Number.isInteger(r.total) ? r.total : Math.round(Number(String(r.total ?? "").replace(/[^\d]/g, "")) || 0);
-  return { total, date: String(r.date ?? ""), store: String(r.store ?? ""), category: String(r.category ?? ""), payment: String(r.payment ?? "") };
+  const items = Array.isArray(r.items) ? r.items : [];
+  return { total, date: String(r.date ?? ""), store: String(r.store ?? ""), category: String(r.category ?? ""), payment: String(r.payment ?? ""), items };
 }
 
 // 東京で使える Claude の jp. 推論プロファイル（Sonnet → Haiku、新しいものから）

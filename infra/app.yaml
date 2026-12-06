@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  わが家の予算 - 本体。Lambda関数URL（画面とAPI）＋ DynamoDB 1テーブル。
-  API Gateway・S3・CloudFront を使わず、Lambda と DynamoDB の常時無料枠に収まる構成。
+  わが家の予算 - 本体。Lambda関数URL（画面とAPI）＋ DynamoDB 1テーブル ＋ レシート写真用の S3 バケット（非公開・暗号化）。
+  API Gateway・CloudFront を使わず、Lambda と DynamoDB の常時無料枠に収まる構成。S3 は月100枚で1年目が年30〜50円ほど。
 
 Parameters:
   Passcode:
@@ -9,6 +9,16 @@ Parameters:
     NoEcho: true
     MinLength: 6
     Description: 夫婦で共有するログインの合言葉（6文字以上）
+  ReceiptStore:
+    Type: String
+    Default: "on"
+    AllowedValues: ["on", "off"]
+    Description: >
+      レシートの写真を S3 に保存するか。デプロイ用ロールに S3 の権限が無い（kakeibo-bootstrap が古い）ときは、
+      デプロイの仕組みが自動で off にして、写真の保存だけを止めて公開する
+
+Conditions:
+  WantReceipts: !Equals [!Ref ReceiptStore, "on"]
 
 Resources:
   Table:
@@ -26,6 +36,52 @@ Resources:
       # 常時無料枠（読み書き各25ユニット）に収まる「プロビジョンド」で小さく確保する
       BillingMode: PROVISIONED
       ProvisionedThroughput: { ReadCapacityUnits: 5, WriteCapacityUnits: 5 }
+
+  # レシートの写真（receipts/<年>/<月>/<id>.jpg）。公開せず、アプリが15分だけ有効なURLを発行して見せる
+  ReceiptBucket:
+    Type: AWS::S3::Bucket
+    Condition: WantReceipts
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub kakeibo-receipts-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+          # 半年たった写真は、すぐ見られるまま保管料が約1/5の Glacier Instant Retrieval に移す（何年分たまっても月数円）
+          - Id: older-to-glacier-ir
+            Status: Enabled
+            Prefix: receipts/
+            Transitions: [{ StorageClass: GLACIER_IR, TransitionInDays: 180 }]
+
+  ReceiptBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: WantReceipts
+    Properties:
+      Bucket: !Ref ReceiptBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # 暗号化されていない通信（http）での読み書きを断る
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt ReceiptBucket.Arn, !Sub "${ReceiptBucket.Arn}/*"]
+            Condition: { Bool: { aws:SecureTransport: "false" } }
 
   LogGroup:
     Type: AWS::Logs::LogGroup
@@ -66,6 +122,13 @@ Resources:
               - Effect: Allow
                 Action: [aws-marketplace:ViewSubscriptions, aws-marketplace:Subscribe]
                 Resource: "*"
+              # レシートの写真の保存・表示・削除（このバケットの中だけ）
+              - !If
+                - WantReceipts
+                - Effect: Allow
+                  Action: [s3:PutObject, s3:GetObject, s3:DeleteObject]
+                  Resource: !Sub arn:aws:s3:::kakeibo-receipts-${AWS::AccountId}/receipts/*
+                - !Ref AWS::NoValue
 
   Function:
     Type: AWS::Lambda::Function
@@ -84,6 +147,7 @@ Resources:
           TABLE_NAME: !Ref Table
           APP_PASSCODE: !Ref Passcode
           OCR_MONTHLY_LIMIT: "120"
+          RECEIPT_BUCKET: !If [WantReceipts, !Ref ReceiptBucket, ""]
       Code:
         # 本物のコードはデプロイ時に GitHub Actions が上書きする
         ZipFile: |

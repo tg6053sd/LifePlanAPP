@@ -22,6 +22,9 @@ const state = {
   year: null, // 年間レポート（/api/year）
   setView: "budget", // 設定: budget（月の予算）・special（臨時費）・income（収入）・tree（分類・費目）
   draft: null, // 設定画面で編集中の内容（保存するまで画面の中だけ）
+  listView: "entries", // 履歴: entries（入力した支出）・receipts（保存したレシートを探す）
+  rq: { q: "", from: "", to: "", min: "", max: "" }, // レシート検索の条件
+  rr: null, // レシート検索の結果
 };
 // 分類・費目の引き方（データを読み直したときに作り直す）
 let ix = treeIndex(null);
@@ -44,7 +47,7 @@ async function api(path, opts = {}) {
     logout();
     throw new Error(data.error ?? "ログインし直してください");
   }
-  if (!res.ok) throw new Error(data.error ?? "通信に失敗しました");
+  if (!res.ok) throw Object.assign(new Error(data.error ?? "通信に失敗しました"), { data });
   return data;
 }
 
@@ -182,7 +185,7 @@ function render() {
       <span class="me">${esc(d.me.name)}</span>
     </header>
     <main class="page">${{ home: homeHtml, list: listHtml, report: reportHtml, settings: settingsHtml }[state.tab](d)}</main>
-    ${state.tab === "home" || state.tab === "list" ? `<button class="fab" data-act="add">＋ 支出を入れる</button>` : ""}
+    ${state.tab === "home" || (state.tab === "list" && state.listView !== "receipts") ? `<button class="fab" data-act="add">＋ 支出を入れる</button>` : ""}
     <nav class="tabs">
       ${[["home", "🏠", "ホーム"], ["list", "🧾", "履歴"], ["report", "📊", "レポート"], ["settings", "⚙️", "設定"]]
         .map(([id, ic, label]) => `<button data-tab="${id}" ${state.tab === id ? 'aria-current="page"' : ""}><span>${ic}</span>${label}</button>`)
@@ -241,8 +244,16 @@ function render() {
       if (!reportLoaded()) refresh();
     })
   );
+  app.querySelectorAll("[data-lview]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.listView = b.dataset.lview;
+      render();
+      if (state.listView === "receipts" && !state.rr) searchReceipts();
+    })
+  );
   $("#logout")?.addEventListener("click", logout);
   if (state.tab === "settings") bindSettings();
+  if (state.tab === "list" && state.listView === "receipts") bindReceipts();
 }
 
 function reportLoaded() {
@@ -381,6 +392,17 @@ function catHtml(c) {
 
 // 履歴: 支出・立替・収入（収入はパパだけに届く）を日ごとに。行をタップすると直せる
 function listHtml(d) {
+  // レシートの保存が使えるときは、上に「入力した支出 / レシート」の切り替えを出す
+  const seg = d.receipts
+    ? `<div class="seg" role="tablist">${[["entries", "入力した支出"], ["receipts", "🧾 レシートを探す"]]
+        .map(([id, label]) => `<button role="tab" data-lview="${id}" aria-selected="${state.listView === id}">${label}</button>`)
+        .join("")}</div>`
+    : "";
+  if (d.receipts && state.listView === "receipts") return seg + receiptsHtml();
+  return seg + entriesHtml(d);
+}
+
+function entriesHtml(d) {
   const advances = d.advances ?? [];
   const incomes = d.incomes ?? [];
   const all = [...d.expenses.map((e) => ({ ...e, type: "expense" })), ...advances.map((e) => ({ ...e, type: "advance" })), ...incomes.map((e) => ({ ...e, type: "income" }))];
@@ -420,7 +442,7 @@ function listHtml(d) {
     }
     return `<div class="exp ${cls}" data-edit="${e.type}:${esc(e.id)}" role="button" tabindex="0" aria-label="直す">
       <span class="ic">${ic}</span>
-      <div class="t"><div>${title}${who}</div><div>${e.src === "card" ? `<span class="pay-badge" title="利用通知メールから自動で記録">💳自動</span>` : pay && e.type !== "income" ? `<span class="pay-badge">${pay.icon}${esc(pay.name)}</span>` : ""}${esc(e.memo) || "&nbsp;"}</div></div>
+      <div class="t"><div>${title}${who}</div><div>${e.receiptId && d.receipts ? `<span class="pay-badge" title="レシートの写真あり">🧾</span>` : ""}${e.src === "card" ? `<span class="pay-badge" title="利用通知メールから自動で記録">💳自動</span>` : pay && e.type !== "income" ? `<span class="pay-badge">${pay.icon}${esc(pay.name)}</span>` : ""}${esc(e.memo) || "&nbsp;"}</div></div>
       <span class="amt num">${amt}</span>
       <button class="del" data-del="${e.type}:${esc(e.id)}" aria-label="削除">✕</button>
     </div>`;
@@ -439,6 +461,192 @@ function listHtml(d) {
         })
         .join("")}
     </section>`;
+}
+
+// ---------------- レシートを探す ----------------
+// 保存したレシート（写真と、読み取った日付・店名・金額・品目）を、言葉・期間・金額で探す
+const RQ_PERIODS = [
+  ["month", "今月"],
+  ["last", "先月"],
+  ["3m", "3か月"],
+  ["year", "今年"],
+  ["all", "すべて"],
+];
+function periodRange(id) {
+  const today = todayJst();
+  const [y, m] = today.split("-").map(Number);
+  const first = (yy, mm) => new Date(Date.UTC(yy, mm - 1, 1)).toISOString().slice(0, 10);
+  const lastDay = (yy, mm) => new Date(Date.UTC(yy, mm, 0)).toISOString().slice(0, 10);
+  if (id === "month") return [first(y, m), ""];
+  if (id === "last") return [first(y, m - 1), lastDay(y, m - 1)];
+  if (id === "3m") return [first(y, m - 2), ""];
+  if (id === "year") return [`${y}-01-01`, ""];
+  return ["", ""];
+}
+
+function receiptsHtml() {
+  const q = state.rq;
+  const cur = RQ_PERIODS.find(([id]) => periodRange(id).join() === [q.from, q.to].join())?.[0];
+  return `
+    <section class="card">
+      <form id="rq-form" class="rq-form" autocomplete="off">
+        <input type="search" name="q" placeholder="店名・品目・メモ（例: 牛乳 ライフ）" value="${esc(q.q)}" enterkeyhint="search">
+        <div class="rq-chips" role="radiogroup" aria-label="期間">${RQ_PERIODS.map(([id, label]) => `<button type="button" class="chip" data-period="${id}" aria-pressed="${cur === id}">${label}</button>`).join("")}</div>
+        <div class="rq-row"><span class="muted">期間</span><input type="date" name="from" value="${esc(q.from)}" aria-label="いつから"><span>〜</span><input type="date" name="to" value="${esc(q.to)}" aria-label="いつまで"></div>
+        <div class="rq-row"><span class="muted">金額</span><input inputmode="numeric" name="min" placeholder="下限" value="${esc(q.min)}" aria-label="金額の下限"><span>〜</span><input inputmode="numeric" name="max" placeholder="上限" value="${esc(q.max)}" aria-label="金額の上限"></div>
+        <button class="primary">🔍 探す</button>
+      </form>
+    </section>
+    <section class="card" id="rq-results">${receiptResultsHtml()}</section>`;
+}
+
+// 検索の結果（ここだけ書き換えるので、入力中の検索欄は消えない）
+function receiptResultsHtml() {
+  const r = state.rr;
+  const list = !r
+    ? `<p class="empty">読み込み中…</p>`
+    : !r.list.length
+      ? `<p class="empty">見つかりませんでした。<br>言葉を短くするか、期間を「すべて」にしてみてください。</p>`
+      : `<div class="rcpt-list">${r.list.map(receiptCardHtml).join("")}</div>${r.more ? `<p class="muted list-hint">新しい100枚だけを出しています。条件をしぼってください</p>` : ""}`;
+  return `<h2>${r ? `見つかったレシート ${r.count}枚・合計 ${yen(r.total)}` : "レシート"}</h2>${list}`;
+}
+
+function receiptCardHtml(x) {
+  const [yy, mm, dd] = x.date.split("-").map(Number);
+  const day = `${yy}/${mm}/${dd}（${"日月火水木金土"[new Date(Date.UTC(yy, mm - 1, dd)).getUTCDay()]}）`;
+  const cat = x.categoryId ? ix.cat(x.categoryId) : null;
+  const sub = cat ? ix.subName(x.categoryId, x.subId) : "";
+  return `<button type="button" class="rcpt" data-rcpt="${esc(x.id)}">
+    <img src="${esc(x.thumbUrl ?? "")}" alt="" loading="lazy">
+    <div class="rcpt-t">
+      <div class="rcpt-top"><strong>${esc(x.store || x.memo || "店名なし")}</strong><span class="num">${x.total != null ? yen(x.total) : "金額なし"}</span></div>
+      <div class="muted">${day}${cat ? ` ・ ${cat.icon} ${esc(sub && sub !== cat.name ? sub : cat.name)}` : ""}</div>
+      ${x.hits?.length ? `<div class="rcpt-hits">${x.hits.map((h) => `<span>${esc(h)}</span>`).join("")}</div>` : x.itemCount ? `<div class="muted">品目 ${x.itemCount}件</div>` : ""}
+      ${x.entry ? "" : `<div class="rcpt-unlinked">まだ支出に記録していません</div>`}
+    </div>
+  </button>`;
+}
+
+let rqSeq = 0; // 続けて探したとき、前の検索の結果で上書きしないための番号
+async function searchReceipts() {
+  const params = new URLSearchParams(Object.entries(state.rq).filter(([, v]) => String(v).trim() !== ""));
+  const seq = ++rqSeq;
+  let rr;
+  try {
+    rr = await api(`/api/receipts?${params}`);
+  } catch (e) {
+    rr = { count: 0, total: 0, list: [] };
+    toast(e.message, true);
+  }
+  if (seq !== rqSeq) return;
+  state.rr = rr;
+  const box = $("#rq-results");
+  if (!box || state.tab !== "list" || state.listView !== "receipts") return;
+  box.innerHTML = receiptResultsHtml();
+  bindReceiptResults();
+}
+
+function bindReceipts() {
+  const form = $("#rq-form");
+  if (!form) return;
+  const read = () => {
+    const f = new FormData(form);
+    const num = (v) => String(v ?? "").replace(/[^\d]/g, "");
+    state.rq = { q: String(f.get("q") ?? "").trim(), from: f.get("from") || "", to: f.get("to") || "", min: num(f.get("min")), max: num(f.get("max")) };
+  };
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    read();
+    document.activeElement?.blur(); // iPhoneのキーボードを閉じる
+    state.rr = null;
+    render();
+    searchReceipts();
+  });
+  form.querySelectorAll("[data-period]").forEach((b) =>
+    b.addEventListener("click", () => {
+      read();
+      [state.rq.from, state.rq.to] = periodRange(b.dataset.period);
+      state.rr = null;
+      render();
+      searchReceipts();
+    })
+  );
+  bindReceiptResults();
+}
+function bindReceiptResults() {
+  app.querySelectorAll("[data-rcpt]").forEach((b) => b.addEventListener("click", () => openReceipt(b.dataset.rcpt)));
+}
+
+// レシート1枚を開く: 写真（タップで原寸）・読み取った内容・品目。支出を開く／支出に記録する／消す
+async function openReceipt(id, { fromEntry = false } = {}) {
+  const bg = document.createElement("div");
+  bg.className = "sheet-bg";
+  bg.innerHTML = `<div class="sheet rcpt-sheet" role="dialog" aria-label="レシート">
+    <div class="sheet-head"><button class="ghost" data-close>閉じる</button><strong>レシート</strong><span></span></div>
+    <p class="empty">読み込み中…</p></div>`;
+  document.body.append(bg);
+  const close = () => bg.remove();
+  bg.addEventListener("click", (e) => e.target === bg && close());
+  $("[data-close]", bg).addEventListener("click", close);
+  let r;
+  try {
+    r = await api(`/api/receipts/${encodeURIComponent(id)}`);
+  } catch (e) {
+    close();
+    return toast(e.message, true);
+  }
+  const x = r.receipt;
+  const cat = x.categoryId ? ix.cat(x.categoryId) : null;
+  const sub = cat ? ix.subName(x.categoryId, x.subId) : "";
+  const pay = paymentOf(x.payment);
+  const names = Object.fromEntries(state.data.members.map((m) => [m.id, m.name]));
+  const fromEdit = fromEntry || document.querySelectorAll(".sheet-bg").length > 1; // 入力を直す画面から開いたとき
+  const sheet = $(".sheet", bg);
+  sheet.innerHTML = `
+    <div class="sheet-head"><button class="ghost" data-close>閉じる</button><strong>レシート</strong><button class="ghost danger" id="rcpt-del">🗑 消す</button></div>
+    <a class="rcpt-photo" href="${esc(r.imageUrl)}" target="_blank" rel="noopener"><img src="${esc(r.imageUrl)}" alt="レシートの写真"></a>
+    <p class="muted rcpt-hint">写真をタップすると大きく開きます（長押しで保存）</p>
+    <dl class="rcpt-meta">
+      <dt>お店</dt><dd>${esc(x.store || "—")}</dd>
+      <dt>日付</dt><dd>${esc(x.date)}</dd>
+      <dt>金額</dt><dd class="num">${x.total != null ? yen(x.total) : "—"}</dd>
+      ${cat ? `<dt>費目</dt><dd>${cat.icon} ${esc(cat.name)}${sub && sub !== cat.name ? ` › ${esc(sub)}` : ""}</dd>` : ""}
+      ${pay ? `<dt>支払</dt><dd>${pay.icon} ${esc(pay.name)}</dd>` : ""}
+      ${x.memo ? `<dt>メモ</dt><dd>${esc(x.memo)}</dd>` : ""}
+      <dt>読み込み</dt><dd>${esc(names[x.by] ?? "")} ${esc(x.uploadedAt.slice(0, 10))}</dd>
+    </dl>
+    ${x.items.length ? `<details class="rcpt-items" open><summary>品目（${x.items.length}件）</summary>${x.items.map((i) => `<div><span>${esc(i.name)}</span><span class="num">${i.price != null ? yen(i.price) : ""}</span></div>`).join("")}</details>` : ""}
+    ${x.entry
+      ? fromEdit ? "" : `<button class="primary" id="rcpt-open">この${TYPE_NAME[x.entry.type] ?? "支出"}を開く（${Number(x.entry.month.slice(5))}月）</button>`
+      : `<button class="primary" id="rcpt-add">＋ この内容で支出に記録する</button>`}`;
+  $("[data-close]", bg).addEventListener("click", close);
+  $("#rcpt-open", bg)?.addEventListener("click", async () => {
+    close();
+    state.month = x.entry.month;
+    state.tab = "list";
+    state.listView = "entries";
+    await refresh();
+    if (entriesOf(x.entry.type).some((e) => e.id === x.entry.id)) openEdit(x.entry.type, x.entry.id);
+    else toast("記録が見つかりませんでした", true);
+  });
+  $("#rcpt-add", bg)?.addEventListener("click", () => {
+    close();
+    openAdd(null, null, { fromReceipt: x });
+  });
+  $("#rcpt-del", bg).addEventListener("click", async () => {
+    if (!confirm(`このレシートの写真を消しますか？${x.entry ? "（支出の記録は残ります）" : ""}`)) return;
+    try {
+      await api(`/api/receipts/${encodeURIComponent(id)}`, { method: "DELETE" });
+      close();
+      toast("レシートを消しました");
+      if (fromEdit) document.querySelector(".sheet-bg")?.remove(); // 開いていた入力の画面も閉じる（レシートのボタンが古くなるため）
+      state.rr = null;
+      await refresh();
+      if (state.tab === "list" && state.listView === "receipts") searchReceipts();
+    } catch (e) {
+      toast(e.message, true);
+    }
+  });
 }
 
 // ---------------- 月次レポート ----------------
@@ -1485,7 +1693,10 @@ function countQuick(key) {
 }
 
 // edit = { type, rec } なら、履歴の1件を直す（同じ画面に今の内容を入れて開く）
+// edit = { fromReceipt } なら、保存済みのレシート（まだ支出に記録していないもの）から入れる
 function openAdd(categoryId, subId, edit) {
+  const fromReceipt = edit?.fromReceipt ?? null;
+  if (fromReceipt) edit = null;
   const s = summarize(state.data);
   const admin = Boolean(state.data.me.admin);
   const rec = edit?.rec ?? null;
@@ -1517,6 +1728,7 @@ function openAdd(categoryId, subId, edit) {
   let digits = rec ? String(Math.abs(rec.amount)) : "";
   let userPicked = Boolean(categoryId) || Boolean(rec); // 費目を自分で選んだら、自動判定で上書きしない
   let ocrShop = "";
+  let receiptId = rec?.receiptId ?? null; // 読み込んだレシート（保存した写真）の id。記録するとつながる
 
   // iPhoneのキーボードで画面が隠れないよう、金額は画面内のテンキーで入れる
   // 文字は大きく、操作は「金額 → 費目（よく使うものはワンタップ）→ 記録する」の3回
@@ -1529,6 +1741,7 @@ function openAdd(categoryId, subId, edit) {
         <strong id="sheet-title"></strong>
         ${rec ? `<button class="ghost danger" id="del-entry">🗑 消す</button>` : `<label class="ghost receipt-mini" title="レシートで入力">📷 レシート<input type="file" accept="image/*" id="receipt" hidden></label>`}
       </div>
+      ${rec && receiptId && state.data.receipts ? `<button type="button" class="show-receipt" id="show-receipt">🧾 この支出のレシートを見る</button>` : ""}
       <div class="mode-seg" role="radiogroup" aria-label="種類">${[["expense", "支出"], ["advance", "🔁 立替"], ...(admin ? [["income", "💰 収入"]] : [])]
         .map(([id, label]) => `<button type="button" data-mode="${id}" aria-pressed="${id === mode}">${label}</button>`)
         .join("")}</div>
@@ -1774,6 +1987,42 @@ function openAdd(categoryId, subId, edit) {
     if (msg) status(msg);
   });
 
+  // 読み取った内容（またはレシート検索から開いたレシートの内容）を入力欄に入れる
+  const applyRead = (r) => {
+    const filled = [];
+    if (r.total) {
+      digits = String(r.total);
+      filled.push("金額");
+    }
+    if (r.date) {
+      $("#date", bg).value = r.date;
+      filled.push("日付");
+      syncOpts();
+    }
+    if (isPayment(r.payment)) {
+      pickPay(r.payment);
+      filled.push("支払方法");
+    }
+    // 店名はAIで読めたときだけメモに入れる（iPhone内の読み取りの店名は崩れやすいので入れない）
+    if (r.shop && r.via === "ai") {
+      $("#memo", bg).value = r.shop;
+      syncClear();
+      syncOpts();
+      ocrShop = r.shop;
+    }
+    userPicked = false;
+    const how = autoPick(r);
+    update();
+    status(
+      (r.note ? `${r.note}。` : "") +
+      (filled.length || how
+        ? `${filled.length ? `${r.via === "ai" ? "AIで" : ""}${filled.join("・")}を読み取りました。` : "金額が読めませんでした。テンキーで入れてください。"}${how ? `${how}。` : "費目を選んでください。"}違っていたら直してから「記録」を押してください`
+        : "うまく読めませんでした。明るい所でレシート全体を撮り直すか、手で入れてください") +
+        (receiptId && !r.fromSaved ? "（レシートの写真も保存しました。履歴の「レシートを探す」から見られます）" : ""),
+      !r.total || (Boolean(r.note) && !r.fromSaved)
+    );
+  };
+
   // レシートの写真 → 金額・日付・店名・費目を自動入力
   $("#receipt", bg)?.addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
@@ -1784,37 +2033,8 @@ function openAdd(categoryId, subId, edit) {
     try {
       const { readReceipt } = await import("/receipt.js");
       const r = await readReceipt(file, (label, p) => status(`${label}… ${Math.round(p * 100)}%`), (path, body) => api(path, { method: "POST", body }));
-      const filled = [];
-      if (r.total) {
-        digits = String(r.total);
-        filled.push("金額");
-      }
-      if (r.date) {
-        $("#date", bg).value = r.date;
-        filled.push("日付");
-        syncOpts();
-      }
-      if (isPayment(r.payment)) {
-        pickPay(r.payment);
-        filled.push("支払方法");
-      }
-      // 店名はAIで読めたときだけメモに入れる（iPhone内の読み取りの店名は崩れやすいので入れない）
-      if (r.shop && r.via === "ai") {
-        $("#memo", bg).value = r.shop;
-        syncClear();
-        syncOpts();
-        ocrShop = r.shop;
-      }
-      userPicked = false;
-      const how = autoPick(r);
-      update();
-      status(
-        (r.note ? `${r.note}。` : "") +
-        (filled.length || how
-          ? `${filled.length ? `${r.via === "ai" ? "AIで" : ""}${filled.join("・")}を読み取りました。` : "金額が読めませんでした。テンキーで入れてください。"}${how ? `${how}。` : "費目を選んでください。"}違っていたら直してから「記録」を押してください`
-          : "うまく読めませんでした。明るい所でレシート全体を撮り直すか、手で入れてください"),
-        !r.total || Boolean(r.note)
-      );
+      receiptId = r.receiptId ?? null;
+      applyRead(r);
     } catch (err) {
       status(err.message || "読み取りに失敗しました", true);
     } finally {
@@ -1826,7 +2046,7 @@ function openAdd(categoryId, subId, edit) {
     const body =
       mode === "income"
         ? { type: "income", amount: Number(digits), lineId, memo: $("#memo", bg).value, date: $("#date", bg).value }
-        : { type: mode, amount: Number(digits) * (mode === "expense" ? sign : 1), categoryId: selected, subId: selectedSub, payment, memo: $("#memo", bg).value, date: $("#date", bg).value, shop: ocrShop, ...(mode === "advance" ? { dir } : {}) };
+        : { type: mode, amount: Number(digits) * (mode === "expense" ? sign : 1), categoryId: selected, subId: selectedSub, payment, memo: $("#memo", bg).value, date: $("#date", bg).value, shop: ocrShop, ...(mode === "advance" ? { dir } : {}), ...(!rec && receiptId ? { receiptId } : {}) };
     try {
       const r = rec
         ? await api(`/api/expenses/${rec.id}?m=${rec.date.slice(0, 7)}&t=${edit.type}`, { method: "PUT", body })
@@ -1840,7 +2060,9 @@ function openAdd(categoryId, subId, edit) {
       }
       close();
       state.month = r.month;
+      if (body.receiptId) state.rr = null; // レシート検索の「まだ記録していません」を消す
       await refresh();
+      if (body.receiptId && state.tab === "list" && state.listView === "receipts") searchReceipts();
       if (rec) return toast(`直しました${r.month !== rec.date.slice(0, 7) ? `（${Number(r.month.slice(5))}月に移しました）` : ""}`);
       if (mode === "income") return toast("収入を記録しました");
       if (mode === "advance") return toast(dir === "back" ? "立替が戻ったと記録しました（収入には入りません）" : "立替として記録しました（支出には入りません）");
@@ -1861,6 +2083,7 @@ function openAdd(categoryId, subId, edit) {
       saveBtn.disabled = false;
     }
   });
+  $("#show-receipt", bg)?.addEventListener("click", () => openReceipt(receiptId, { fromEntry: true }));
   $("#del-entry", bg)?.addEventListener("click", async () => {
     if (!confirm(`${TYPE_NAME[edit.type]} ${yen(rec.amount)} の入力を消しますか？`)) return;
     if (await removeEntry(edit.type, rec.id, false)) {
@@ -1896,6 +2119,10 @@ function openAdd(categoryId, subId, edit) {
   $("#memo-clear", bg).hidden = !$("#memo", bg).value;
   syncOpts();
   setMode(mode);
+  if (fromReceipt) {
+    receiptId = fromReceipt.id;
+    applyRead({ total: fromReceipt.total, date: fromReceipt.date, shop: fromReceipt.store, categoryId: fromReceipt.categoryId, subId: fromReceipt.subId, payment: fromReceipt.payment, via: "ai", fromSaved: true, note: "保存したレシートから入れました" });
+  }
 }
 
 let toastTimer;
@@ -1910,7 +2137,7 @@ function toast(msg, bad = false) {
 }
 
 // アプリに戻ってきたとき・1分ごとに最新化（夫婦の入力をすぐ反映）
-const canAutoRefresh = () => document.visibilityState === "visible" && state.token && state.tab !== "settings" && !document.querySelector(".sheet-bg");
+const canAutoRefresh = () => document.visibilityState === "visible" && state.token && state.tab !== "settings" && !(state.tab === "list" && state.listView === "receipts") && !document.querySelector(".sheet-bg");
 document.addEventListener("visibilitychange", () => canAutoRefresh() && refresh());
 setInterval(() => canAutoRefresh() && refresh(), 60_000);
 

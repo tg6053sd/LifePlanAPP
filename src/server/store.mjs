@@ -10,6 +10,7 @@
 //   PK = "SETTINGS"       SK = "TREE"                       … 分類・費目と費目の区分（設定画面で変える）
 //   PK = "YEAR#2026"      SK = "SPECIAL"                    … 臨時費の年間予算（費目ごとに月別の金額）
 //   PK = "YEAR#2026"      SK = "INCOME"                     … 収入の予定と実績（パパだけが見る）
+//   PK = "RCPT#2026"      SK = "R#<id>"                     … 保存したレシート1枚（読み込んだ年ごと。写真は S3、ここは日付・店名・金額・品目と支出とのつながり）
 import { randomUUID } from "node:crypto";
 
 export function createStore() {
@@ -25,6 +26,13 @@ export function memoryStore() {
     },
     async putDoc(p, s, data) {
       items.set(k(p, s), { data: structuredClone(data) });
+    },
+    async deleteDoc(p, s) {
+      items.delete(k(p, s));
+    },
+    // PK が p で SK が prefix で始まるものすべて
+    async listDocs(p, prefix) {
+      return [...items.entries()].filter(([key]) => key.startsWith(`${p}|${prefix}`)).map(([, v]) => structuredClone(v.data));
     },
     async getBudget(month) {
       return structuredClone(items.get(k(pk(month), "BUDGET"))?.data ?? null);
@@ -125,6 +133,23 @@ function dynamoStore(table) {
     async putDoc(p, s, data) {
       const { doc, d } = await lib();
       await doc.send(new d.PutCommand({ TableName: table, Item: { PK: p, SK: s, data } }));
+    },
+    async deleteDoc(p, s) {
+      const { doc, d } = await lib();
+      await doc.send(new d.DeleteCommand({ TableName: table, Key: { PK: p, SK: s } }));
+    },
+    async listDocs(p, prefix) {
+      const { doc, d } = await lib();
+      const out = [];
+      let ExclusiveStartKey;
+      do {
+        const r = await doc.send(
+          new d.QueryCommand({ TableName: table, KeyConditionExpression: "PK = :pk AND begins_with(SK, :sk)", ExpressionAttributeValues: { ":pk": p, ":sk": prefix }, ExclusiveStartKey })
+        );
+        out.push(...r.Items.map((i) => i.data));
+        ExclusiveStartKey = r.LastEvaluatedKey;
+      } while (ExclusiveStartKey);
+      return out;
     },
     async getBudget(month) {
       const { doc, d } = await lib();
@@ -248,8 +273,8 @@ export function newId() {
   return randomUUID().slice(0, 8);
 }
 
-function newExpense({ amount, categoryId, subId, payment, memo, date, by }) {
-  return { id: newId(), amount, categoryId, subId, payment, memo, date, by, createdAt: new Date().toISOString() };
+function newExpense({ amount, categoryId, subId, payment, memo, date, by, receiptId }) {
+  return { id: newId(), amount, categoryId, subId, payment, memo, date, by, ...(receiptId ? { receiptId } : {}), createdAt: new Date().toISOString() };
 }
 
 // 同じ費目が続けば回数を増やし、別の費目に直されたら新しい費目に切り替える（最後に直した結果を優先）

@@ -1,6 +1,6 @@
 // わが家の予算: 画面の処理（ビルド不要の素のJavaScript）
 import { guessCategory } from "/receipt-parse.mjs";
-import { PAYMENTS, KINDS, isAdvanceSub, isPayment, paymentOf, treeIndex, splitByKind, budgetTotal } from "/categories.mjs";
+import { PAYMENTS, KINDS, ADVANCE_SUB, isAdvanceSub, isPayment, paymentOf, treeIndex, splitByKind, budgetTotal } from "/categories.mjs";
 import { parseCsv, mfRecords } from "/mf-import.mjs";
 const $ = (sel, el = document) => el.querySelector(sel);
 const app = $("#app");
@@ -1247,11 +1247,19 @@ function cardReviewForm(d) {
     const sub = ix.subName(cid, sid);
     return `${c?.icon ?? "❓"} ${esc(c?.name ?? "削除された分類")}${sub && sub !== c?.name ? ` › ${esc(sub)}` : ""}`;
   };
+  // 選べる費目: 分類ごと（立替・投資の費目は下にまとめる）＋ 立替（いつでも選べる）＋ 投資の費目
+  const opt = (sel, cid, sid, text) => `<option value="${esc(cid + "/" + sid)}" ${sel === `${cid}/${sid}` ? "selected" : ""}>${esc(text)}</option>`;
+  const advKey = { cid: ADVANCE_SUB.categoryId, sid: ADVANCE_SUB.subId };
+  const investSubs = ix.cats.flatMap((c) => c.subs.filter((x) => x.kind === "invest").map((x) => ({ c, x })));
   const options = (sel) =>
     `<option value="" ${sel ? "" : "selected"} disabled>分類・費目を選んでください</option>` +
     ix.cats
-      .map((c) => `<optgroup label="${esc(c.icon + " " + c.name)}">${c.subs.filter((x) => x.kind !== "invest").map((x) => `<option value="${esc(c.id + "/" + x.id)}" ${sel === `${c.id}/${x.id}` ? "selected" : ""}>${esc(c.name)} › ${esc(x.name)}</option>`).join("")}</optgroup>`)
-      .join("");
+      .map((c) => [c, c.subs.filter((x) => x.kind !== "invest" && !isAdvanceSub(c.id, x.id))])
+      .filter(([, subs]) => subs.length)
+      .map(([c, subs]) => `<optgroup label="${esc(c.icon + " " + c.name)}">${subs.map((x) => opt(sel, c.id, x.id, `${c.name} › ${x.name}`)).join("")}</optgroup>`)
+      .join("") +
+    `<optgroup label="🔁 立替">${opt(sel, advKey.cid, advKey.sid, "立替（あとで戻る・支出に入れない）")}</optgroup>` +
+    (investSubs.length ? `<optgroup label="📈 投資">${investSubs.map(({ c, x }) => opt(sel, c.id, x.id, `投資 › ${x.name}`)).join("")}</optgroup>` : "");
   const MATCH = {
     same: ["same", "✅ 同じ明細が入力済み"],
     near: ["near", "🤔 似た明細あり（日付が違う）"],

@@ -885,9 +885,11 @@ async function applyCardReview(body, me) {
       continue;
     }
     if (a.action !== "add") badRequest("action が正しくありません");
-    const categoryId = ix.activeCat(a.categoryId) ? a.categoryId : c.categoryId;
-    if (!ix.activeCat(categoryId)) badRequest("分類を選び直してください");
-    const subId = a.subId != null && ix.isSub(categoryId, a.subId) ? a.subId : categoryId === c.categoryId && ix.isSub(categoryId, c.subId) ? c.subId : ix.defaultSub(categoryId);
+    // 立替は設定で費目を消していても選べる（支出でも収入でもない記録として残す）
+    const adv = isAdvanceSub(a.categoryId, a.subId);
+    const categoryId = adv || ix.activeCat(a.categoryId) ? a.categoryId : c.categoryId;
+    if (!adv && !ix.activeCat(categoryId)) badRequest("分類を選び直してください");
+    const subId = adv ? a.subId : a.subId != null && ix.isSub(categoryId, a.subId) ? a.subId : categoryId === c.categoryId && ix.isSub(categoryId, c.subId) ? c.subId : ix.defaultSub(categoryId);
     const month = c.date.slice(0, 7);
     await budgetFor(month);
     const e = { id: c.id, amount: c.amount, categoryId, subId, payment: "card", memo: c.shop, date: c.date, by: c.by, createdAt: new Date().toISOString(), src: "card" };

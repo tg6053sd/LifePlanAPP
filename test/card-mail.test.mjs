@@ -167,3 +167,26 @@ test("マネーフォワードの取り込みは、カード明細で登録し�
   const m = await call("GET", "/api/month", { token: p, q: { m: "2031-06" } });
   assert.equal(m.data.expenses.length, 3);
 });
+
+test("カード明細は投資の費目と立替でも登録できる（立替は設定で費目を消していても選べる）", async () => {
+  const p = await login("husband");
+  await send([
+    { id: "v1", subject: "x", body: mailNow("2031/07/03", "テスト証券", "30,000") },
+    { id: "v2", subject: "x", body: mailNow("2031/07/04", "テスト立替店", "5,000") },
+  ]);
+  // 立替払いの費目を設定画面で消した状態にする
+  const tree = (await call("GET", "/api/month", { token: p, q: { m: "2031-07" } })).data.tree;
+  const cats = tree.cats.filter((c) => !c.deleted).map((c) => ({ ...c, subs: c.subs.filter((x) => !x.deleted && x.id !== "立替払い") }));
+  assert.equal((await call("PUT", "/api/tree", { token: p, body: { tree: { cats } } })).status, 200);
+  const rv = await review(p);
+  const of = (shop) => rv.pending.find((c) => c.shop === shop);
+  const ap = await decide(p, [
+    { id: of("テスト証券").id, action: "add", categoryId: "other", subId: "積立NISA・投信" },
+    { id: of("テスト立替店").id, action: "add", categoryId: "special", subId: "立替払い" },
+  ]);
+  assert.equal(ap.data.added, 2);
+  const d = (await call("GET", "/api/month", { token: p, q: { m: "2031-07" } })).data;
+  assert.equal(d.expenses.find((e) => e.memo === "テスト証券").subId, "積立NISA・投信");
+  assert.ok(!d.expenses.some((e) => e.memo === "テスト立替店"));
+  assert.equal(d.advances.find((e) => e.memo === "テスト立替店").dir, "out");
+});

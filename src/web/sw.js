@@ -1,5 +1,5 @@
 // オフラインでも画面がすぐ開くように、画面のファイルだけキャッシュする（データは毎回サーバーから）
-const CACHE = "kakeibo-v18";
+const CACHE = "kakeibo-v19";
 const SHELL = ["/", "/app.js", "/receipt-parse.mjs", "/categories.mjs", "/mf-import.mjs", "/receipt.js", "/style.css", "/manifest.webmanifest", "/icon-192.png"];
 
 self.addEventListener("install", (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
@@ -18,5 +18,40 @@ self.addEventListener("fetch", (e) => {
         return res;
       })
       .catch(() => caches.match(e.request))
+  );
+});
+
+// 毎月の支払いの通知（サーバーが毎朝9時に送る Web Push）
+self.addEventListener("push", (e) => {
+  let m = {};
+  try {
+    m = e.data?.json() ?? {};
+  } catch {
+    m = { body: e.data?.text() };
+  }
+  e.waitUntil(
+    self.registration.showNotification(m.title ?? "わが家の予算", {
+      body: m.body ?? "",
+      tag: m.tag,
+      icon: "/icon-192.png",
+      badge: "/icon-192.png",
+      data: { url: m.url ?? "/" },
+    })
+  );
+});
+
+// 通知をタップしたら、開いているアプリをその画面にする（無ければ開く）
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  const url = e.notification.data?.url ?? "/";
+  e.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
+      const c = list.find((x) => new URL(x.url).origin === location.origin);
+      if (c) {
+        c.postMessage({ open: new URL(url, location.origin).searchParams.get("open") });
+        return c.focus();
+      }
+      return self.clients.openWindow(url);
+    })
   );
 });

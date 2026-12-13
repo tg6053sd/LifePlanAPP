@@ -200,6 +200,7 @@ function render() {
   $('[data-act="prev"]').addEventListener("click", () => shiftMonth(-1));
   $('[data-act="next"]').addEventListener("click", () => shiftMonth(1));
   $('[data-act="add"]')?.addEventListener("click", () => openAdd());
+  $('[data-act="recur"]')?.addEventListener("click", () => openRecur());
   $('[data-act="card-review"]')?.addEventListener("click", () => {
     state.tab = "settings";
     state.draft = null;
@@ -266,6 +267,7 @@ function homeHtml(d) {
       <div class="sub num"><span>使った ${yen(s.livingSpent)}</span><span>予算 ${yen(s.livingBudget)}</span></div>
       <div class="bar ${lvl}"><span style="width:${pct}%"></span></div>
     </section>
+    ${d.recurDue ? `<button class="alert card-pending" data-act="recur">🔔 毎月の支払い: ${esc(d.recurDue.names.join("・"))}${d.recurDue.count > d.recurDue.names.length ? ` ほか` : ""} の${d.recurDue.count}件が登録待ちです ›</button>` : ""}
     ${d.cardPending ? `<button class="alert card-pending" data-act="card-review">💳 カード明細が${d.cardPending}件 確認待ちです（同じ明細の入力がないか自動で調べました）›</button>` : ""}
     ${over.length ? `<div class="alert over">⚠️ 予算オーバー: ${over.map((c) => `${esc(c.name)}（${yen(-c.rest)}超え）`).join("、")}</div>` : ""}
     ${warn.length ? `<div class="alert warn">もうすぐ予算: ${warn.map((c) => `${esc(c.name)}（残り${yen(c.rest)}）`).join("、")}</div>` : ""}
@@ -892,11 +894,12 @@ function yearHtml(d) {
 // 月の予算・臨時費（年間予算を月別に）・収入（パパだけ）・分類と費目（パパだけ）。
 // 編集中の内容は state.draft に持ち、「保存」を押すまでサーバーには送らない
 function settingViews(d) {
-  return [["budget", "月の予算"], ["special", "臨時費"], ["fav", "よく使う分類"], ...(d.me.admin ? [["income", "収入"], ["tree", "分類・費目"], ["card", `カード明細${d.cardPending ? `(${d.cardPending})` : ""}`], ["import", "取り込み"]] : [])];
+  return [["budget", "月の予算"], ["special", "臨時費"], ["fav", "よく使う分類"], ...(d.me.admin ? [["income", "収入"], ["tree", "分類・費目"], ["card", `カード明細${d.cardPending ? `(${d.cardPending})` : ""}`], ["recur", `毎月の支払い${d.recurDue ? `(${d.recurDue.count})` : ""}`], ["import", "取り込み"]] : [])];
 }
 
 function openSettings(view) {
   if (view === "card") cardRev.data = null; // 開くたびに突合し直す
+  if (view === "recur" && !recur.dirty) recur.data = null; // 開くたびに登録待ちを読み直す
   state.setView = view;
   render();
 }
@@ -911,6 +914,7 @@ function ensureDraft(d) {
   const key = draftKey(view);
   if (state.draft?.key === key) return true;
   if (view === "card") return true; // カード明細は cardRev を使う
+  if (view === "recur") return true; // 毎月の支払いは recur を使う
   if (view === "import") return true; // 取り込みは state.imp を使う（月を変えても選んだファイルは残す）
   if (view === "budget") state.draft = { key, data: { lines: structuredClone(d.budget.categories), fixed: { ...(d.budget.fixed ?? {}) } } };
   else if (view === "special") state.draft = { key, data: { plan: structuredClone(d.special.plan), notes: structuredClone(d.special.notes ?? {}) } };
@@ -943,7 +947,7 @@ function settingsHtml(d) {
   const ready = ensureDraft(d);
   const body = !ready
     ? `<section class="card"><p class="empty">読み込み中…</p></section>`
-    : { budget: budgetForm, special: specialForm, fav: favForm, income: incomeForm, tree: treeForm, card: cardReviewForm, import: importForm }[state.setView](d);
+    : { budget: budgetForm, special: specialForm, fav: favForm, income: incomeForm, tree: treeForm, card: cardReviewForm, recur: recurForm, import: importForm }[state.setView](d);
   return `${seg}${body}<button class="ghost" id="logout">ログアウト</button>`;
 }
 
@@ -1447,11 +1451,276 @@ function bindImport() {
 }
 
 // 設定画面の入力・ボタン
+// ---------------- 毎月の支払い（パパだけ） ----------------
+// カードの利用通知メールが来ない継続課金（Netflix など）・水光熱費を登録しておき、支払日に知らせる。
+// 金額を決めてある支払いはボタン1つで、変動する支払いは金額を入れて登録する（カードのサイトで明細を確かめてから）
+const recur = { data: null, loading: false, items: null, dirty: false, amounts: new Map(), busy: false, thisDevice: null, pushMsg: "" };
+const DAY_OPTIONS = [...Array.from({ length: 30 }, (_, i) => [i + 1, `${i + 1}日`]), [31, "月末"]];
+const dayLabel = (day) => (day >= 31 ? "月末" : `${day}日`);
+const mdDate = (date) => `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`;
+
+function loadRecur() {
+  if (recur.loading) return;
+  recur.loading = true;
+  api("/api/recurring")
+    .then(setRecur)
+    .catch((e) => toast(e.message, true))
+    .finally(() => {
+      recur.loading = false;
+      if (state.tab === "settings" && state.setView === "recur") render();
+    });
+}
+
+function setRecur(r) {
+  recur.data = r;
+  if (!recur.dirty) recur.items = structuredClone(r.items);
+  if (state.data) state.data.recurDue = r.due.length ? { count: r.due.length, names: r.due.slice(0, 3).map((x) => x.name) } : null;
+  checkThisDevice();
+}
+
+// この端末で通知を受け取る設定になっているか（サーバーの一覧にこの端末の宛先があるか）
+async function checkThisDevice() {
+  try {
+    const reg = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistration() : null;
+    const sub = await reg?.pushManager?.getSubscription();
+    const on = Boolean(sub && recur.data?.push.devices.some((x) => x.endpoint === sub.endpoint));
+    if (on !== recur.thisDevice) {
+      recur.thisDevice = on;
+      if (state.tab === "settings" && state.setView === "recur") render();
+    }
+  } catch {
+    recur.thisDevice = false;
+  }
+}
+
+const b64uToBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+const isIos = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const isStandalone = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+const deviceName = () => (isIos() ? (/iPad/.test(navigator.userAgent) ? "iPad" : "iPhone") : /Android/.test(navigator.userAgent) ? "Android" : /Mac/.test(navigator.userAgent) ? "Mac" : /Windows/.test(navigator.userAgent) ? "Windows" : "PC");
+
+async function enablePush() {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+    recur.pushMsg = isIos() && !isStandalone() ? "iPhoneでは、Safariの共有ボタン →「ホーム画面に追加」で入れたアプリから開くと、通知をオンにできます。" : "このブラウザは通知に対応していません。";
+    return render();
+  }
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") {
+    recur.pushMsg = isIos() ? "通知が許可されていません。iPhoneの「設定」→「通知」→「わが家の予算」で通知を許可してください。" : "通知が許可されていません。ブラウザのサイトの設定で通知を許可してください。";
+    return render();
+  }
+  const reg = await navigator.serviceWorker.ready;
+  const key = b64uToBytes(recur.data.push.publicKey);
+  let sub = await reg.pushManager.getSubscription();
+  // 前に別の鍵で登録した宛先は使えないので作り直す
+  if (sub && sub.options?.applicationServerKey && new Uint8Array(sub.options.applicationServerKey).join() !== key.join()) {
+    await sub.unsubscribe();
+    sub = null;
+  }
+  sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+  await api("/api/push", { method: "POST", body: { subscription: sub.toJSON(), device: deviceName() } });
+  recur.pushMsg = "この端末に通知するようにしました。「テスト通知」で届くか確かめられます。";
+  recur.thisDevice = null;
+  loadRecur();
+}
+
+async function disablePush() {
+  const reg = await navigator.serviceWorker.getRegistration();
+  const sub = await reg?.pushManager.getSubscription();
+  if (sub) {
+    await api("/api/push", { method: "DELETE", body: { endpoint: sub.endpoint } });
+    await sub.unsubscribe().catch(() => {});
+  }
+  recur.pushMsg = "この端末への通知をやめました。";
+  recur.thisDevice = null;
+  loadRecur();
+}
+
+function recurForm(d) {
+  if (!recur.data) {
+    loadRecur();
+    return `<section class="card"><p class="empty">読み込み中…</p></section>`;
+  }
+  const { due, history, push, schedule } = recur.data;
+  const items = recur.items;
+  const label = (cid, sid) => {
+    const c = ix.cat(cid);
+    const sub = ix.subName(cid, sid);
+    return `${c?.icon ?? "❓"} ${esc(c?.name ?? "削除された分類")}${sub && sub !== c?.name ? ` › ${esc(sub)}` : ""}`;
+  };
+  const payLabel = (p) => (p ? `${paymentOf(p)?.icon ?? ""} ${esc(paymentOf(p)?.name ?? "")}` : "");
+  const dueRow = (x) => {
+    const k = `${x.month}:${x.id}`;
+    return `<div class="rc-row">
+      <div class="cr-head"><span class="cr-date num">${mdDate(x.date)}</span><span class="cr-shop">${esc(x.name)}</span><span class="num cr-amt">${x.amount ? yen(x.amount) : "変動"}</span></div>
+      <div class="muted rc-meta">${label(x.categoryId, x.subId)}　<span class="pay">${payLabel(x.payment)}</span>${x.today ? `<span class="who-badge">今日</span>` : ""}</div>
+      <div class="rc-act">
+        <input inputmode="numeric" class="rc-amt" data-rcamt="${esc(k)}" placeholder="金額（円）" value="${esc(recur.amounts.get(k) ?? (x.amount ?? ""))}" aria-label="${esc(x.name)}の金額">
+        <button class="primary small" data-rcpay="${esc(k)}:add" ${recur.busy ? "disabled" : ""}>登録</button>
+        <button class="ghost small" data-rcpay="${esc(k)}:skip" ${recur.busy ? "disabled" : ""}>今月はなし</button>
+      </div>
+    </div>`;
+  };
+  const opt = (sel, cid, sid, text) => `<option value="${esc(cid + "/" + sid)}" ${sel === `${cid}/${sid}` ? "selected" : ""}>${esc(text)}</option>`;
+  const catOptions = (sel) =>
+    ix.cats
+      .map((c) => [c, c.subs.filter((x) => !isAdvanceSub(c.id, x.id))])
+      .filter(([, subs]) => subs.length)
+      .map(([c, subs]) => `<optgroup label="${esc(c.icon + " " + c.name)}">${subs.map((x) => opt(sel, c.id, x.id, `${c.name} › ${x.name}${x.kind === "invest" ? "（投資）" : ""}`)).join("")}</optgroup>`)
+      .join("");
+  const itemRow = (x, i) => {
+    const dkKey = `recur:${x.id ?? `new${i}`}`;
+    return `<details class="sp-item rc-item ${x.active === false ? "off" : ""}" ${x.id && !x.open ? dk(dkKey) : `open data-dk="${esc(dkKey)}"`}>
+      <summary><span class="nm">${esc(x.name || "（新しい支払い）")}</span><span class="num muted">毎月${dayLabel(x.day)}・${x.amount ? yen(x.amount) : "変動"}${x.active === false ? "・停止中" : ""}</span></summary>
+      <div class="rc-fields">
+        <label>名前<input data-rcf="${i}:name" value="${esc(x.name)}" maxlength="30" placeholder="Netflix・電気代など"></label>
+        <label>支払日<select data-rcf="${i}:day">${DAY_OPTIONS.map(([v, t]) => `<option value="${v}" ${Number(x.day) === v ? "selected" : ""}>毎月${t}</option>`).join("")}</select></label>
+        <label>金額<input data-rcf="${i}:amount" inputmode="numeric" value="${x.amount ?? ""}" placeholder="空なら毎回入力（変動）"></label>
+        <label>分類・費目<select data-rcf="${i}:cat">${catOptions(`${x.categoryId}/${x.subId}`)}</select></label>
+        <label>支払方法<select data-rcf="${i}:payment">${PAYMENTS.map((p) => `<option value="${p.id}" ${x.payment === p.id ? "selected" : ""}>${p.icon} ${esc(p.label)}</option>`).join("")}</select></label>
+        <label class="rc-check"><input type="checkbox" data-rcf="${i}:active" ${x.active === false ? "" : "checked"}> 支払日に知らせる</label>
+        <button class="ghost danger small" data-rcdel="${i}">この支払いを消す</button>
+      </div>
+    </details>`;
+  };
+  const histRow = (h) => `<div class="cr-done"><span class="num">${h.date ? mdDate(h.date) : `${Number(h.month.slice(5))}月`}</span><span class="cr-shop">${esc(h.name)}</span><span class="num">${h.status === "added" ? yen(h.amount) : ""}</span><span class="muted">${h.status === "added" ? "登録しました" : "今月はなし"}</span><button class="ghost small" data-rcundo="${esc(h.month + ":" + h.itemId)}">取り消す</button></div>`;
+  const pushNote = !schedule
+    ? `<p class="note cr-need">毎朝の通知は、AWSの土台（kakeibo-bootstrap）を更新すると動きます。それまでは、アプリを開いたときにホームでお知らせします。</p>`
+    : "";
+  return `
+    <section class="card">
+      <h2>🔔 登録待ちの支払い</h2>
+      ${
+        due.length
+          ? `<p class="muted note">支払日が来た支払いです。カードのサイトで明細を確かめてから「登録」を押すと、支払日の日付で支出に入ります。金額が違ったら直してから押してください。</p>${due.map(dueRow).join("")}`
+          : `<p class="empty">登録待ちの支払いはありません。</p>`
+      }
+    </section>
+    <section class="card">
+      <h2>📲 支払日の通知</h2>
+      <p class="muted note">支払日の朝9時に、この画面を開く通知が届きます（パパの端末だけ）。通知する端末: ${push.devices.length ? push.devices.map((x) => esc(x.device || "端末")).join("・") : "まだありません"}</p>
+      ${pushNote}
+      <div class="rc-push">
+        ${recur.thisDevice ? `<button class="ghost" id="rc-push-off">この端末の通知をやめる</button><button class="ghost" id="rc-push-test">テスト通知</button>` : `<button class="primary" id="rc-push-on">この端末に通知する</button>`}
+      </div>
+      ${recur.pushMsg ? `<p class="note">${esc(recur.pushMsg)}</p>` : ""}
+      ${isIos() && !isStandalone() ? `<p class="muted note">iPhoneは、ホーム画面に追加したアプリから開いたときだけ通知をオンにできます。</p>` : ""}
+    </section>
+    <section class="card">
+      <h2>毎月の支払い（${items.length}件）</h2>
+      <p class="muted note">カードの利用通知メールが来ないもの（Netflixなどの継続課金・水光熱費・通信費）を登録します。金額が毎月同じなら金額を、変わるなら空にしておくと、登録のときに入力します。</p>
+      ${items.map(itemRow).join("") || `<p class="empty">まだありません。</p>`}
+      <button class="ghost add" id="rc-add">＋ 支払いを足す</button>
+      <button class="primary" id="rc-save" ${recur.dirty && !recur.busy ? "" : "disabled"}>${recur.dirty ? "保存する" : "保存済み"}</button>
+    </section>
+    ${history.length ? `<details class="card" ${dk("recur:hist")}><summary><h2 style="display:inline">最近登録した支払い（${history.length}件・取り消せます）</h2></summary>${history.map(histRow).join("")}</details>` : ""}`;
+}
+
+function bindRecur() {
+  const redraw = () => {
+    const y = scrollY;
+    render();
+    scrollTo(0, y);
+  };
+  const on = (sel, ev, fn) => app.querySelectorAll(sel).forEach((el) => el.addEventListener(ev, () => fn(el)));
+  const markDirty = () => {
+    recur.dirty = true;
+    const b = $("#rc-save");
+    if (b) (b.disabled = false), (b.textContent = "保存する");
+  };
+  on("[data-rcf]", "change", (el) => {
+    const [i, f] = el.dataset.rcf.split(":");
+    const x = recur.items[Number(i)];
+    if (f === "name") x.name = el.value.trim();
+    else if (f === "day") x.day = Number(el.value);
+    else if (f === "amount") x.amount = numVal(el.value) || null;
+    else if (f === "cat") [x.categoryId, x.subId] = el.value.split("/");
+    else if (f === "payment") x.payment = el.value;
+    else if (f === "active") x.active = el.checked;
+    markDirty();
+    if (f !== "name" && f !== "amount") redraw();
+  });
+  on("[data-rcf$=':name'], [data-rcf$=':amount']", "input", markDirty);
+  on("[data-rcdel]", "click", (el) => {
+    const x = recur.items[Number(el.dataset.rcdel)];
+    if (x.id && !confirm(`「${x.name}」を消しますか？（登録済みの支出は残ります）`)) return;
+    recur.items.splice(Number(el.dataset.rcdel), 1);
+    recur.dirty = true;
+    redraw();
+  });
+  $("#rc-add")?.addEventListener("click", () => {
+    const [c, s] = ix.isSub("utility", "電気代") ? ["utility", "電気代"] : [ix.cats[0].id, ix.defaultSub(ix.cats[0].id)];
+    recur.items.push({ id: null, name: "", day: 27, amount: null, categoryId: c, subId: s, payment: "card", active: true, open: true });
+    recur.dirty = true;
+    redraw();
+  });
+  $("#rc-save")?.addEventListener("click", async () => {
+    recur.busy = true;
+    try {
+      const r = await api("/api/recurring", { method: "PUT", body: { items: recur.items.map(({ open, ...x }) => x) } });
+      recur.dirty = false;
+      setRecur(r);
+      toast("毎月の支払いを保存しました");
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      recur.busy = false;
+      redraw();
+    }
+  });
+  on("[data-rcamt]", "input", (el) => recur.amounts.set(el.dataset.rcamt, el.value));
+  on("[data-rcpay]", "click", async (el) => {
+    const [month, itemId, action] = el.dataset.rcpay.split(":");
+    const amount = numVal(recur.amounts.get(`${month}:${itemId}`) ?? $(`[data-rcamt="${month}:${itemId}"]`)?.value ?? "");
+    if (action === "add" && !amount) return toast("金額を入れてください", true);
+    if (recur.dirty) return toast("先に「毎月の支払い」を保存してください", true);
+    recur.busy = true;
+    try {
+      const r = await api("/api/recurring/pay", { method: "POST", body: { itemId, month, action, amount } });
+      recur.amounts.delete(`${month}:${itemId}`);
+      setRecur(r);
+      toast(action === "add" ? `${yen(amount)} を支出に登録しました` : "今月の分はなしにしました");
+      if (action === "add" && month === state.month) refresh();
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      recur.busy = false;
+      redraw();
+    }
+  });
+  on("[data-rcundo]", "click", async (el) => {
+    const [month, itemId] = el.dataset.rcundo.split(":");
+    try {
+      setRecur(await api("/api/recurring/pay", { method: "POST", body: { itemId, month, action: "undo" } }));
+      toast("取り消しました（支出も消しました）");
+      if (month === state.month) refresh();
+    } catch (e) {
+      toast(e.message, true);
+    }
+    redraw();
+  });
+  const guard = (fn) => async () => {
+    try {
+      await fn();
+    } catch (e) {
+      recur.pushMsg = e.message || "通知の設定に失敗しました";
+      redraw();
+    }
+  };
+  $("#rc-push-on")?.addEventListener("click", guard(enablePush));
+  $("#rc-push-off")?.addEventListener("click", guard(disablePush));
+  $("#rc-push-test")?.addEventListener("click", guard(async () => {
+    await api("/api/push/test", { method: "POST" });
+    recur.pushMsg = "テスト通知を送りました。数秒で届きます。";
+    redraw();
+  }));
+}
+
 function bindSettings() {
   app.querySelectorAll("[data-setview]").forEach((b) => b.addEventListener("click", () => openSettings(b.dataset.setview)));
   app.querySelectorAll("details[data-dk]").forEach((el) => el.addEventListener("toggle", () => (el.open ? openKeys.add(el.dataset.dk) : openKeys.delete(el.dataset.dk))));
   if (state.setView === "import") return bindImport();
   if (state.setView === "card") return bindCardReview();
+  if (state.setView === "recur") return bindRecur();
   const D = state.draft?.data;
   if (!D) return;
   const on = (sel, ev, fn) => app.querySelectorAll(sel).forEach((el) => el.addEventListener(ev, () => fn(el)));
@@ -2137,5 +2406,24 @@ const canAutoRefresh = () => document.visibilityState === "visible" && state.tok
 document.addEventListener("visibilitychange", () => canAutoRefresh() && refresh());
 setInterval(() => canAutoRefresh() && refresh(), 60_000);
 
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+function openRecur() {
+  state.tab = "settings";
+  state.draft = null;
+  scrollTo(0, 0);
+  openSettings("recur");
+}
+
+// 通知から開いたとき（/?open=recur）は、毎月の支払いの画面にする
+if (new URLSearchParams(location.search).get("open") === "recur") {
+  state.tab = "settings";
+  state.setView = "recur";
+  history.replaceState(null, "", "/");
+}
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  // アプリを開いたまま通知をタップしたとき
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (e.data?.open === "recur" && state.token && state.data) openRecur();
+  });
+}
 refresh();

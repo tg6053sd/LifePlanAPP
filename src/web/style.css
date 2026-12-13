@@ -476,7 +476,7 @@ details.card > summary { cursor: pointer; list-style: none; }
 .kind-dot.special { background: var(--special); }
 .kind-dot.invest { background: var(--invest); }
 @media (min-width: 640px) { .cat.flat { padding: 8px 0; }
-.cat.flat .ic { grid-row: auto; }
+.cat.flat .ic { grid-row: auto; } }
 .adv-sum { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 12px; }
 .adv-sum > div { background: var(--advance-soft); border-radius: 12px; padding: 8px 10px; display: grid; }
 .adv-sum small { font-size: 11px; color: var(--muted); }
@@ -511,3 +511,18 @@ input[type="search"] { border: 1.5px solid var(--line); background: var(--card);
 .rcpt-meta dd { margin: 0; }
 .rcpt-items summary { font-weight: 700; padding: 6px 0; }
 .rcpt-items div { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; border-top: 1px solid var(--line); font-size: 14px; }
+/* 毎月の支払い */
+.rc-row { border-top: 1px solid var(--line); padding: 12px 0; display: grid; gap: 6px; }
+.rc-meta { font-size: 13px; }
+.rc-meta .pay { white-space: nowrap; }
+.rc-act { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; }
+.rc-amt { text-align: right; padding: 10px; font-size: 16px; }
+.primary.small { padding: 10px 16px; font-size: 15px; border-radius: 12px; }
+.rc-item summary { display: flex; justify-content: space-between; gap: 8px; }
+.rc-item.off summary .nm { opacity: .5; }
+.rc-fields { display: grid; gap: 10px; padding: 10px 0 4px; }
+.rc-fields label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.rc-fields input, .rc-fields select { font: inherit; font-size: 16px; padding: 9px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--text, inherit); }
+.rc-fields .rc-check { display: flex; align-items: center; gap: 8px; color: inherit; font-size: 15px; }
+.rc-fields .rc-check input { width: 20px; height: 20px; }
+.rc-push { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }

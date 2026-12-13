@@ -17,8 +17,17 @@ Parameters:
       レシートの写真を S3 に保存するか。デプロイ用ロールに S3 の権限が無い（kakeibo-bootstrap が古い）ときは、
       デプロイの仕組みが自動で off にして、写真の保存だけを止めて公開する
 
+  Reminder:
+    Type: String
+    Default: "on"
+    AllowedValues: ["on", "off"]
+    Description: >
+      毎朝9時（日本時間）に「毎月の支払い」の支払日を通知するか（EventBridge のスケジュール）。デプロイ用ロールに
+      EventBridge の権限が無い（kakeibo-bootstrap が古い）ときは、デプロイの仕組みが自動で off にする（アプリを開いたときのお知らせは出る）
+
 Conditions:
   WantReceipts: !Equals [!Ref ReceiptStore, "on"]
+  WantReminder: !Equals [!Ref Reminder, "on"]
 
 Resources:
   Table:
@@ -150,6 +159,7 @@ Resources:
           APP_PASSCODE: !Ref Passcode
           OCR_MONTHLY_LIMIT: "120"
           RECEIPT_BUCKET: !If [WantReceipts, !Ref ReceiptBucket, ""]
+          REMINDER_SCHEDULE: !Ref Reminder
       Code:
         # 本物のコードはデプロイ時に GitHub Actions が上書きする
         ZipFile: |
@@ -177,6 +187,30 @@ Resources:
       Action: lambda:InvokeFunction
       Principal: "*"
       InvokedViaFunctionUrl: true
+
+  # 毎朝9時（日本時間 = UTC 0時）に、今日が支払日の「毎月の支払い」をパパの端末に通知する（Web Push）。
+  # EventBridge のスケジュールは無料、Lambda は月30回ほどで常時無料枠の中
+  ReminderRule:
+    Type: AWS::Events::Rule
+    Condition: WantReminder
+    Properties:
+      Name: kakeibo-daily-reminder
+      Description: 毎月の支払いの支払日を、毎朝9時に通知する
+      ScheduleExpression: cron(0 0 * * ? *)
+      State: ENABLED
+      Targets:
+        - Id: app
+          Arn: !GetAtt Function.Arn
+          Input: '{"source":"kakeibo.reminder"}'
+
+  ReminderPermission:
+    Type: AWS::Lambda::Permission
+    Condition: WantReminder
+    Properties:
+      FunctionName: !Ref Function
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ReminderRule.Arn
 
 Outputs:
   AppUrl:

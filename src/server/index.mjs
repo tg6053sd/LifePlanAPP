@@ -13,6 +13,8 @@ import { readReceiptImage } from "./ocr.mjs";
 import { createPhotoStore, normalize, matches, cleanItems } from "./receipts.mjs";
 import { isPayment, isKind, isAdvanceSub, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, pruneTree, upgradeKinds, KINDS_VERSION, treeIndex, normalizeBudget, splitByKind, budgetTotal, fixedBudgetTotal } from "../web/categories.mjs";
 import { planImport } from "../web/mf-import.mjs";
+import { validateRecurring, duePayments, dueDate, reminderMessage, validSubscription } from "./recurring.mjs";
+import { newVapidKeys, sendPush } from "./webpush.mjs";
 
 // AIでのレシート読み取りは月にこの回数まで（1回 約2.5円 → 120回で約300円）
 const OCR_MONTHLY_LIMIT = Number(process.env.OCR_MONTHLY_LIMIT || 120);
@@ -40,6 +42,9 @@ const STATIC = Object.fromEntries(
 );
 
 export async function handler(event) {
+  // 毎朝9時（日本時間）に EventBridge から呼ばれる: 今日が支払日の「毎月の支払い」をパパに通知する。
+  // 関数URLからの呼び出しには requestContext が必ずつくので、外からこの形では呼べない
+  if (!event?.requestContext && event?.source === "kakeibo.reminder") return await sendReminders();
   try {
     return await route(event);
   } catch (err) {
@@ -112,7 +117,7 @@ async function route(event) {
     return json(200, {
       advances,
       favorites: (fav?.cats ?? []).filter((id) => ix.activeCat(id)), // 入力画面のよく使う分類（人ごと。未設定は空）
-      ...(me.admin ? { incomes, incomeLines: income.lines.map(({ id, name, icon }) => ({ id, name, icon })), cardPending: (await loadQueue()).items.filter((x) => x.status === "pending").length } : {}),
+      ...(me.admin ? { incomes, incomeLines: income.lines.map(({ id, name, icon }) => ({ id, name, icon })), cardPending: (await loadQueue()).items.filter((x) => x.status === "pending").length, recurDue: await recurDue() } : {}),
       month,
       me,
       receipts: Boolean(photos), // レシートの保存・検索が使えるか
@@ -352,6 +357,50 @@ async function route(event) {
   if (path === "/api/card-review" && (method === "GET" || method === "POST")) {
     if (!me.admin) throw new HttpError(403, "パパだけが使えます");
     return json(200, method === "GET" ? await cardReview() : await applyCardReview(body, me));
+  }
+
+  // 毎月の支払い（パパだけ）: 一覧・登録待ち・この月に登録した分・通知の設定
+  if (path === "/api/recurring" && (method === "GET" || method === "PUT")) {
+    if (!me.admin) throw new HttpError(403, "パパだけが使えます");
+    if (method === "PUT") {
+      const prev = (await store.getDoc("SETTINGS", "RECUR"))?.items ?? [];
+      let items;
+      try {
+        items = validateRecurring(body.items, treeIndex(await loadTree()), prev, { newId, isPayment });
+      } catch (e) {
+        throw new HttpError(400, e.message);
+      }
+      await store.putDoc("SETTINGS", "RECUR", { items });
+    }
+    return json(200, await recurringState(me));
+  }
+
+  // 登録待ちの支払いを 登録（add）・見送り（skip）・取り消し（undo）する。{ itemId, month, action, amount, date }
+  if (method === "POST" && path === "/api/recurring/pay") {
+    if (!me.admin) throw new HttpError(403, "パパだけが使えます");
+    await payRecurring(body, me);
+    return json(200, await recurringState(me));
+  }
+
+  // この端末に通知する（POST）・やめる（DELETE）・試しに送る（POST /api/push/test）
+  if (path === "/api/push" && (method === "POST" || method === "DELETE")) {
+    if (!me.admin) throw new HttpError(403, "パパだけが使えます");
+    const doc = (await store.getDoc("SETTINGS", `PUSH#${me.id}`)) ?? { subs: [] };
+    if (method === "POST") {
+      const sub = validSubscription(body.subscription);
+      if (!sub) throw new HttpError(400, "この端末の通知の登録が読めませんでした");
+      doc.subs = [...doc.subs.filter((x) => x.endpoint !== sub.endpoint), { ...sub, device: String(body.device ?? "").slice(0, 40), at: new Date().toISOString() }].slice(-5);
+      const keys = await vapidKeys();
+      await store.putDoc("SETTINGS", "VAPID", { ...keys, subject: `https://${event.headers?.host ?? "localhost"}` });
+    } else doc.subs = doc.subs.filter((x) => x.endpoint !== body.endpoint);
+    await store.putDoc("SETTINGS", `PUSH#${me.id}`, doc);
+    return json(200, { devices: doc.subs.length });
+  }
+  if (method === "POST" && path === "/api/push/test") {
+    if (!me.admin) throw new HttpError(403, "パパだけが使えます");
+    const r = await pushTo(me.id, { title: "🔔 通知のテスト", body: "毎月の支払いの日に、このように届きます", url: "/?open=recur", tag: "test" });
+    if (!r.sent) throw new HttpError(400, r.devices ? "通知を送れませんでした。この端末で通知をオンにし直してください" : "通知する端末がありません");
+    return json(200, r);
   }
 
   // カード自動取り込みの設定（パパだけ）: Gmail に貼るスクリプトと、最近の受信のようす
@@ -902,6 +951,133 @@ async function applyCardReview(body, me) {
   }
   await saveQueue(queue);
   return { ...result, ...(await cardReview()) };
+}
+
+// ---- 毎月の支払い ----
+async function recurItems() {
+  return (await store.getDoc("SETTINGS", "RECUR"))?.items ?? [];
+}
+async function recurDone(months) {
+  const docs = await Promise.all(months.map((m) => store.getDoc(`MONTH#${m}`, "RECUR")));
+  return Object.fromEntries(months.map((m, i) => [m, docs[i] ?? { done: {} }]));
+}
+async function dueNow(items) {
+  const today = todayJst();
+  const done = await recurDone([prevMonth(today.slice(0, 7)), today.slice(0, 7)]);
+  return { due: duePayments(items ?? (await recurItems()), done, today, prevMonth), done };
+}
+// ホームのお知らせ用: 登録待ちの件数と名前
+async function recurDue() {
+  const items = await recurItems();
+  if (!items.length) return null;
+  const { due } = await dueNow(items);
+  return due.length ? { count: due.length, names: due.slice(0, 3).map((x) => x.name) } : null;
+}
+
+async function recurringState(me) {
+  const items = await recurItems();
+  const { due, done } = await dueNow(items);
+  const month = todayJst().slice(0, 7);
+  const byId = new Map(items.map((x) => [x.id, x]));
+  // この月と前の月に登録・見送りしたもの（取り消せるように）
+  const history = Object.entries(done)
+    .flatMap(([m, d]) => Object.entries(d.done ?? {}).map(([id, x]) => ({ itemId: id, month: m, name: byId.get(id)?.name ?? x.name ?? "（消した支払い）", ...x })))
+    .sort((a, b) => (a.at < b.at ? 1 : -1));
+  const push = (await store.getDoc("SETTINGS", `PUSH#${me.id}`)) ?? { subs: [] };
+  return {
+    items,
+    due,
+    history,
+    month,
+    push: { publicKey: (await vapidKeys()).publicKey, devices: push.subs.map((x) => ({ endpoint: x.endpoint, device: x.device, at: x.at })) },
+    // 毎朝の通知の仕組み（EventBridge）があるか。無ければアプリを開いたときのお知らせだけ
+    schedule: process.env.REMINDER_SCHEDULE === "on",
+  };
+}
+
+async function payRecurring(body, me) {
+  const items = await recurItems();
+  const it = items.find((x) => x.id === body.itemId);
+  const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(body.month ?? "") ? body.month : badRequest("月が正しくありません");
+  const doc = (await store.getDoc(`MONTH#${month}`, "RECUR")) ?? { done: {} };
+  const cur = doc.done[body.itemId];
+  if (body.action === "undo") {
+    if (!cur) return;
+    if (cur.status === "added" && cur.entryId) {
+      if (cur.type === "advance") {
+        const old = (await store.listRecords(month, PREFIX.advance)).find((x) => x.id === cur.entryId);
+        if (old) await store.deleteRecord(month, PREFIX.advance, old);
+      } else await store.deleteExpense(month, cur.entryId);
+    }
+    delete doc.done[body.itemId];
+    await store.putDoc(`MONTH#${month}`, "RECUR", doc);
+    return;
+  }
+  if (!it) throw new HttpError(404, "その支払いは見つかりません。画面を開き直してください");
+  if (cur) throw new HttpError(409, `${it.name}はこの月の分を登録済みです`);
+  if (body.action === "skip") {
+    doc.done[it.id] = { status: "skipped", name: it.name, at: new Date().toISOString(), by: me.id };
+    await store.putDoc(`MONTH#${month}`, "RECUR", doc);
+    return;
+  }
+  if (body.action !== "add") badRequest("action が正しくありません");
+  // 日付は支払日（直してもよいが、同じ月の中だけ）
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(body.date ?? "") && body.date.slice(0, 7) === month ? body.date : null;
+  const entry = await validateEntry("expense", { amount: body.amount ?? it.amount, categoryId: it.categoryId, subId: it.subId, payment: it.payment, memo: it.name, date: date ?? dueDate(it, month) }, me);
+  await budgetFor(month);
+  const e = { id: newId(), ...entry, by: me.id, createdAt: new Date().toISOString(), src: "recur", recurId: it.id };
+  let type = "expense";
+  if (isAdvanceSub(e.categoryId, e.subId)) {
+    type = "advance";
+    await store.putRecord(month, PREFIX.advance, { ...e, type, dir: "out" });
+  } else await store.putExpense(month, e);
+  doc.done[it.id] = { status: "added", entryId: e.id, type, amount: e.amount, date: e.date, name: it.name, at: e.createdAt, by: me.id };
+  await store.putDoc(`MONTH#${month}`, "RECUR", doc);
+}
+
+// 通知の鍵（VAPID）。初めて使うときに作って保存する
+async function vapidKeys() {
+  const saved = await store.getDoc("SETTINGS", "VAPID");
+  if (saved?.publicKey) return saved;
+  const keys = newVapidKeys();
+  await store.putDoc("SETTINGS", "VAPID", keys);
+  return keys;
+}
+
+// その人の端末すべてに送る。もう使えない端末（アプリを消した・通知を切った）は一覧から外す
+async function pushTo(memberId, message) {
+  const doc = (await store.getDoc("SETTINGS", `PUSH#${memberId}`)) ?? { subs: [] };
+  if (!doc.subs.length) return { devices: 0, sent: 0 };
+  const keys = await vapidKeys();
+  const subject = keys.subject ?? "https://example.invalid";
+  let sent = 0;
+  const gone = new Set();
+  for (const sub of doc.subs) {
+    try {
+      const r = await sendPush(sub, message, keys, subject);
+      if (r.ok) sent++;
+      else {
+        if (r.gone) gone.add(sub.endpoint);
+        console.warn(`通知を送れませんでした: ${new URL(sub.endpoint).host} ${r.status}`);
+      }
+    } catch (err) {
+      console.warn("通知を送れませんでした", err?.message);
+    }
+  }
+  if (gone.size) await store.putDoc("SETTINGS", `PUSH#${memberId}`, { subs: doc.subs.filter((x) => !gone.has(x.endpoint)) });
+  return { devices: doc.subs.length - gone.size, sent };
+}
+
+export async function sendReminders() {
+  const items = await recurItems();
+  if (!items.length) return { sent: 0, reason: "no items" };
+  const { due } = await dueNow(items);
+  const yenFmt = (n) => `¥${Math.round(n).toLocaleString("ja-JP")}`;
+  const msg = reminderMessage(due, yenFmt);
+  if (!msg) return { sent: 0, reason: "nothing due today", pending: due.length };
+  const r = await pushTo("husband", msg);
+  console.log(`毎月の支払いの通知: ${msg.title} → ${r.sent}/${r.devices}台`);
+  return r;
 }
 
 function importRecords(list) {

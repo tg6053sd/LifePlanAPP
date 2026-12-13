@@ -83,6 +83,10 @@ Resources:
               - Effect: Allow
                 Action: s3:*
                 Resource: !Sub arn:aws:s3:::kakeibo-receipts-${AWS::AccountId}
+              # 「毎月の支払い」を毎朝通知するスケジュール（EventBridge のルール kakeibo-*）の作成・設定
+              - Effect: Allow
+                Action: events:*
+                Resource: !Sub arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/kakeibo-*
               - Effect: Allow
                 Action: [iam:GetRole, iam:CreateRole, iam:DeleteRole, iam:PassRole, iam:PutRolePolicy, iam:DeleteRolePolicy, iam:GetRolePolicy, iam:AttachRolePolicy, iam:DetachRolePolicy, iam:TagRole, iam:UntagRole, iam:UpdateAssumeRolePolicy]
                 Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/kakeibo-app-*

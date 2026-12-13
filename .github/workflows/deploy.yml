@@ -102,12 +102,12 @@ jobs:
               aws iam delete-role --role-name kakeibo-app-function && echo "残っていたロールを削除しました" || true
             fi
           fi
-          deploy() { # $1 = レシートの写真の保存（on / off）
+          deploy() { # $1 = レシートの写真の保存、$2 = 毎月の支払いの毎朝の通知（on / off）
             aws cloudformation deploy \
               --stack-name kakeibo-app \
               --template-file infra/app.yaml \
               --capabilities CAPABILITY_NAMED_IAM \
-              --parameter-overrides "Passcode=${{ secrets.APP_PASSCODE }}" "ReceiptStore=$1" \
+              --parameter-overrides "Passcode=${{ secrets.APP_PASSCODE }}" "ReceiptStore=$1" "Reminder=$2" \
               --no-fail-on-empty-changeset
           }
           why() {
@@ -118,8 +118,10 @@ jobs:
             [ -n "$CS" ] && [ "$CS" != "None" ] && aws cloudformation describe-events --change-set-name "$CS" --output text 2>/dev/null | head -20 || true
             echo "::endgroup::"
           }
-          if deploy on; then
+          has() { aws cloudformation describe-stack-resource --stack-name kakeibo-app --logical-resource-id "$1" >/dev/null 2>&1; }
+          if deploy on on; then
             echo "レシートの写真の保存: 有効（S3 バケット kakeibo-receipts-…）"
+            echo "毎月の支払いの通知: 有効（毎朝9時、EventBridge のルール kakeibo-daily-reminder）"
           else
             why
             # 元に戻し終わるまで待つ（戻している途中は次の更新ができない）
@@ -128,12 +130,14 @@ jobs:
               case "$ST" in *_IN_PROGRESS) sleep 10 ;; *) break ;; esac
             done
             echo "スタックの状態: $ST"
-            # レシート用のバケットをまだ作れていない（デプロイ用ロールに S3 の権限が無い）ときは、写真の保存だけ止めて公開する
-            if aws cloudformation describe-stack-resource --stack-name kakeibo-app --logical-resource-id ReceiptBucket >/dev/null 2>&1; then
-              exit 1
-            fi
-            echo "::warning::レシートの写真用の S3 バケットを作れませんでした。AWS の kakeibo-bootstrap スタックを新しい infra/bootstrap.yaml で更新してから、もう一度 Deploy を実行してください（docs/receipts.md）。今回は写真の保存を止めて公開します"
-            deploy off || { why; exit 1; }
+            # デプロイ用ロールの権限が足りず、まだ作れていないもの（kakeibo-bootstrap が古い）は止めて公開する
+            RS=on; RM=on
+            has ReceiptBucket || RS=off
+            has ReminderRule || RM=off
+            if [ "$RS" = on ] && [ "$RM" = on ]; then exit 1; fi
+            [ "$RS" = off ] && echo "::warning::レシートの写真用の S3 バケットを作れませんでした。AWS の kakeibo-bootstrap スタックを新しい infra/bootstrap.yaml で更新してから、もう一度 Deploy を実行してください（docs/receipts.md）。今回は写真の保存を止めて公開します"
+            [ "$RM" = off ] && echo "::warning::毎月の支払いを毎朝通知するスケジュール（EventBridge）を作れませんでした。AWS の kakeibo-bootstrap スタックを新しい infra/bootstrap.yaml で更新してから、もう一度 Deploy を実行してください（docs/recurring.md）。今回はアプリを開いたときのお知らせだけにします"
+            deploy "$RS" "$RM" || { why; exit 1; }
           fi
 
       - uses: actions/setup-node@v4

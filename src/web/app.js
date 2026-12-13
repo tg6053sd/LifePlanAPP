@@ -1457,6 +1457,10 @@ function bindImport() {
 const recur = { data: null, loading: false, items: null, dirty: false, amounts: new Map(), busy: false, thisDevice: null, pushMsg: "" };
 const DAY_OPTIONS = [...Array.from({ length: 30 }, (_, i) => [i + 1, `${i + 1}日`]), [31, "月末"]];
 const dayLabel = (day) => (day >= 31 ? "月末" : `${day}日`);
+const CYCLE_OPTIONS = [["monthly", "毎月"], ["odd", "2か月に1回（奇数月: 1・3・5…月）"], ["even", "2か月に1回（偶数月: 2・4・6…月）"]];
+const SHIFT_OPTIONS = [["none", "ずらさない"], ["before", "前の平日にずらす"], ["after", "次の平日にずらす"]];
+const cycleLabel = (c) => (c === "odd" ? "奇数月" : c === "even" ? "偶数月" : "毎月");
+const shiftLabel = (s) => (s === "before" ? "土日祝は前の平日" : s === "after" ? "土日祝は次の平日" : "");
 const mdDate = (date) => `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`;
 
 function loadRecur() {
@@ -1552,7 +1556,7 @@ function recurForm(d) {
     const k = `${x.month}:${x.id}`;
     return `<div class="rc-row">
       <div class="cr-head"><span class="cr-date num">${mdDate(x.date)}</span><span class="cr-shop">${esc(x.name)}</span><span class="num cr-amt">${x.amount ? yen(x.amount) : "変動"}</span></div>
-      <div class="muted rc-meta">${label(x.categoryId, x.subId)}　<span class="pay">${payLabel(x.payment)}</span>${x.today ? `<span class="who-badge">今日</span>` : ""}</div>
+      <div class="muted rc-meta">${label(x.categoryId, x.subId)}　<span class="pay">${payLabel(x.payment)}</span>${x.cycle && x.cycle !== "monthly" ? `<span class="who-badge">${Number(x.month.slice(5))}月分</span>` : ""}${x.today ? `<span class="who-badge">今日</span>` : ""}</div>
       <div class="rc-act">
         <input inputmode="numeric" class="rc-amt" data-rcamt="${esc(k)}" placeholder="金額（円）" value="${esc(recur.amounts.get(k) ?? (x.amount ?? ""))}" aria-label="${esc(x.name)}の金額">
         <button class="primary small" data-rcpay="${esc(k)}:add" ${recur.busy ? "disabled" : ""}>登録</button>
@@ -1570,10 +1574,12 @@ function recurForm(d) {
   const itemRow = (x, i) => {
     const dkKey = `recur:${x.id ?? `new${i}`}`;
     return `<details class="sp-item rc-item ${x.active === false ? "off" : ""}" ${x.id && !x.open ? dk(dkKey) : `open data-dk="${esc(dkKey)}"`}>
-      <summary><span class="nm">${esc(x.name || "（新しい支払い）")}</span><span class="num muted">毎月${dayLabel(x.day)}・${x.amount ? yen(x.amount) : "変動"}${x.active === false ? "・停止中" : ""}</span></summary>
+      <summary><span class="nm">${esc(x.name || "（新しい支払い）")}</span><span class="num muted">${cycleLabel(x.cycle)}${dayLabel(x.day)}・${x.amount ? yen(x.amount) : "変動"}${x.active === false ? "・停止中" : ""}</span></summary>
       <div class="rc-fields">
         <label>名前<input data-rcf="${i}:name" value="${esc(x.name)}" maxlength="30" placeholder="Netflix・電気代など"></label>
-        <label>支払日<select data-rcf="${i}:day">${DAY_OPTIONS.map(([v, t]) => `<option value="${v}" ${Number(x.day) === v ? "selected" : ""}>毎月${t}</option>`).join("")}</select></label>
+        <label>支払う月<select data-rcf="${i}:cycle">${CYCLE_OPTIONS.map(([v, t]) => `<option value="${v}" ${(x.cycle ?? "monthly") === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+        <label>支払日<select data-rcf="${i}:day">${DAY_OPTIONS.map(([v, t]) => `<option value="${v}" ${Number(x.day) === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+        <label>土日・祝日・年末年始に当たったら<select data-rcf="${i}:shift">${SHIFT_OPTIONS.map(([v, t]) => `<option value="${v}" ${(x.shift ?? "none") === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>
         <label>金額<input data-rcf="${i}:amount" inputmode="numeric" value="${x.amount ?? ""}" placeholder="空なら毎回入力（変動）"></label>
         <label>分類・費目<select data-rcf="${i}:cat">${catOptions(`${x.categoryId}/${x.subId}`)}</select></label>
         <label>支払方法<select data-rcf="${i}:payment">${PAYMENTS.map((p) => `<option value="${p.id}" ${x.payment === p.id ? "selected" : ""}>${p.icon} ${esc(p.label)}</option>`).join("")}</select></label>
@@ -1607,7 +1613,7 @@ function recurForm(d) {
     </section>
     <section class="card">
       <h2>毎月の支払い（${items.length}件）</h2>
-      <p class="muted note">カードの利用通知メールが来ないもの（Netflixなどの継続課金・水光熱費・通信費）を登録します。金額が毎月同じなら金額を、変わるなら空にしておくと、登録のときに入力します。</p>
+      <p class="muted note">カードの利用通知メールが来ないもの（Netflixなどの継続課金・水光熱費・通信費）を登録します。金額が毎月同じなら金額を、変わるなら空にしておくと、登録のときに入力します。水道・NHKのような2か月に1回の支払いは「支払う月」で奇数月か偶数月を選びます。</p>
       ${items.map(itemRow).join("") || `<p class="empty">まだありません。</p>`}
       <button class="ghost add" id="rc-add">＋ 支払いを足す</button>
       <button class="primary" id="rc-save" ${recur.dirty && !recur.busy ? "" : "disabled"}>${recur.dirty ? "保存する" : "保存済み"}</button>
@@ -1632,6 +1638,8 @@ function bindRecur() {
     const x = recur.items[Number(i)];
     if (f === "name") x.name = el.value.trim();
     else if (f === "day") x.day = Number(el.value);
+    else if (f === "cycle") x.cycle = el.value;
+    else if (f === "shift") x.shift = el.value;
     else if (f === "amount") x.amount = numVal(el.value) || null;
     else if (f === "cat") [x.categoryId, x.subId] = el.value.split("/");
     else if (f === "payment") x.payment = el.value;
@@ -1649,7 +1657,7 @@ function bindRecur() {
   });
   $("#rc-add")?.addEventListener("click", () => {
     const [c, s] = ix.isSub("utility", "電気代") ? ["utility", "電気代"] : [ix.cats[0].id, ix.defaultSub(ix.cats[0].id)];
-    recur.items.push({ id: null, name: "", day: 27, amount: null, categoryId: c, subId: s, payment: "card", active: true, open: true });
+    recur.items.push({ id: null, name: "", day: 27, cycle: "monthly", shift: "after", amount: null, categoryId: c, subId: s, payment: "card", active: true, open: true });
     recur.dirty = true;
     redraw();
   });
@@ -1679,7 +1687,7 @@ function bindRecur() {
       recur.amounts.delete(`${month}:${itemId}`);
       setRecur(r);
       toast(action === "add" ? `${yen(amount)} を支出に登録しました` : "今月の分はなしにしました");
-      if (action === "add" && month === state.month) refresh();
+      if (action === "add") refresh();
     } catch (e) {
       toast(e.message, true);
     } finally {
@@ -1692,7 +1700,7 @@ function bindRecur() {
     try {
       setRecur(await api("/api/recurring/pay", { method: "POST", body: { itemId, month, action: "undo" } }));
       toast("取り消しました（支出も消しました）");
-      if (month === state.month) refresh();
+      refresh();
     } catch (e) {
       toast(e.message, true);
     }

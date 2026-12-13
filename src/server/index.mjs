@@ -963,8 +963,9 @@ async function recurDone(months) {
 }
 async function dueNow(items) {
   const today = todayJst();
-  const done = await recurDone([prevMonth(today.slice(0, 7)), today.slice(0, 7)]);
-  return { due: duePayments(items ?? (await recurItems()), done, today, prevMonth), done };
+  const month = today.slice(0, 7);
+  const done = await recurDone([prevMonth(month), month, shiftMonth(month, 1)]);
+  return { due: duePayments(items ?? (await recurItems()), done, today, prevMonth, (m) => shiftMonth(m, 1)), done };
 }
 // ホームのお知らせ用: 登録待ちの件数と名前
 async function recurDue() {
@@ -1005,9 +1006,9 @@ async function payRecurring(body, me) {
     if (!cur) return;
     if (cur.status === "added" && cur.entryId) {
       if (cur.type === "advance") {
-        const old = (await store.listRecords(month, PREFIX.advance)).find((x) => x.id === cur.entryId);
-        if (old) await store.deleteRecord(month, PREFIX.advance, old);
-      } else await store.deleteExpense(month, cur.entryId);
+        const old = (await store.listRecords(cur.entryMonth ?? month, PREFIX.advance)).find((x) => x.id === cur.entryId);
+        if (old) await store.deleteRecord(cur.entryMonth ?? month, PREFIX.advance, old);
+      } else await store.deleteExpense(cur.entryMonth ?? month, cur.entryId);
     }
     delete doc.done[body.itemId];
     await store.putDoc(`MONTH#${month}`, "RECUR", doc);
@@ -1021,17 +1022,18 @@ async function payRecurring(body, me) {
     return;
   }
   if (body.action !== "add") badRequest("action が正しくありません");
-  // 日付は支払日（直してもよいが、同じ月の中だけ）
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(body.date ?? "") && body.date.slice(0, 7) === month ? body.date : null;
-  const entry = await validateEntry("expense", { amount: body.amount ?? it.amount, categoryId: it.categoryId, subId: it.subId, payment: it.payment, memo: it.name, date: date ?? dueDate(it, month) }, me);
-  await budgetFor(month);
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(body.date ?? "") ? body.date : null;
+  // 日付は支払日（土日祝でずれた日。前後の月にずれることもある）。支払わない月なら、その月の1日
+  const entry = await validateEntry("expense", { amount: body.amount ?? it.amount, categoryId: it.categoryId, subId: it.subId, payment: it.payment, memo: it.name, date: date ?? dueDate(it, month) ?? `${month}-01` }, me);
+  const entryMonth = entry.date.slice(0, 7); // 支出を入れる月（ずれて前後の月になることがある）
+  await budgetFor(entryMonth);
   const e = { id: newId(), ...entry, by: me.id, createdAt: new Date().toISOString(), src: "recur", recurId: it.id };
   let type = "expense";
   if (isAdvanceSub(e.categoryId, e.subId)) {
     type = "advance";
-    await store.putRecord(month, PREFIX.advance, { ...e, type, dir: "out" });
-  } else await store.putExpense(month, e);
-  doc.done[it.id] = { status: "added", entryId: e.id, type, amount: e.amount, date: e.date, name: it.name, at: e.createdAt, by: me.id };
+    await store.putRecord(entryMonth, PREFIX.advance, { ...e, type, dir: "out" });
+  } else await store.putExpense(entryMonth, e);
+  doc.done[it.id] = { status: "added", entryId: e.id, entryMonth, type, amount: e.amount, date: e.date, name: it.name, at: e.createdAt, by: me.id };
   await store.putDoc(`MONTH#${month}`, "RECUR", doc);
 }
 

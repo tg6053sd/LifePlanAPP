@@ -897,7 +897,8 @@ async function cardReview(q) {
 //   add  … 支出（支払方法=カード、src=card）として登録。立替払いの費目なら立替に
 //          date・memo を送れば、その日付・メモで登録する（無ければ明細の日付・お店の名前）
 //   skip … 登録しない（同じ明細がある）。同じ明細の支払方法が空ならカードにする
-//          fixDate: true なら、入力済みの支出の日付をカードの日付に直す（似た明細で日付が違うとき）
+//          入力済みの支出（ママの入力も）を直せる: date … 日付、categoryId/subId … 費目
+//          （fixDate: true は date=カードの日付 と同じ。以前の画面用）
 //   undo … 反映・見送りを取り消して確認待ちに戻す（登録した支出は消す）
 async function applyCardReview(body, me) {
   const list = Array.isArray(body.items) ? body.items.slice(0, 200) : badRequest("items がありません");
@@ -917,13 +918,15 @@ async function applyCardReview(body, me) {
           if (old) await store.deleteRecord(month, prefix, old);
         }
       }
-      if (c.status === "skipped" && c.linkedTo && (c.paySet || c.dateFixedFrom)) {
-        let t = await findNearExpense(c.linkedTo, c.date);
+      if (c.status === "skipped" && c.linkedTo && (c.paySet || c.dateFixedFrom || c.catFixedFrom)) {
+        let t = await findNearExpense(c.linkedTo, c.fixedTo ?? c.date);
         if (t && c.paySet && t.payment === "card") t = { ...t, payment: null };
-        if (t && c.dateFixedFrom && t.date === c.date) await moveExpense(t, c.dateFixedFrom);
+        // 直したあとで履歴から別の費目に変えていたら、そちらを残す
+        if (t && c.catFixedFrom && t.categoryId === c.categoryId && t.subId === c.subId) t = { ...t, ...c.catFixedFrom };
+        if (t && c.dateFixedFrom && t.date === (c.fixedTo ?? c.date)) await moveExpense(t, c.dateFixedFrom);
         else if (t) await store.putExpense(t.date.slice(0, 7), t);
       }
-      Object.assign(c, { status: "pending", doneAt: null, doneBy: null, linkedTo: null, paySet: false, dateFixedFrom: null, entryDate: null, entryMemo: null });
+      Object.assign(c, { status: "pending", doneAt: null, doneBy: null, linkedTo: null, paySet: false, dateFixedFrom: null, catFixedFrom: null, fixedTo: null, entryDate: null, entryMemo: null });
       result.undone++;
       continue;
     }
@@ -931,11 +934,28 @@ async function applyCardReview(body, me) {
     if (a.action === "skip") {
       const t = a.targetId ? await findNearExpense(a.targetId, c.date) : null;
       const setPay = Boolean(t && t.payment == null);
-      // マネーフォワードの取り込み明細は、再取り込みで二重にならないよう同じ月の中でだけ直す
-      const fix = Boolean(t && a.fixDate === true && t.date !== c.date && (t.src !== "mf" || t.date.slice(0, 7) === c.date.slice(0, 7)));
-      if (fix) await moveExpense({ ...t, ...(setPay ? { payment: "card" } : {}) }, c.date);
-      else if (setPay) await store.putExpense(t.date.slice(0, 7), { ...t, payment: "card" });
-      Object.assign(c, { status: "skipped", linkedTo: t?.id ?? a.targetId ?? null, paySet: setPay, dateFixedFrom: fix ? t.date : null, doneAt: new Date().toISOString(), doneBy: me.id });
+      // 日付: マネーフォワードの取り込み明細は、再取り込みで二重にならないよう同じ月の中でだけ直す
+      const want = okEntryDate(a.date, c.date) ? a.date : a.fixDate === true ? c.date : null;
+      const fix = Boolean(t && want && t.date !== want && (t.src !== "mf" || t.date.slice(0, 7) === want.slice(0, 7)));
+      // 費目: ふつうの分類の費目だけ（立替・投資への付け替えは履歴から）
+      const cat = t && a.categoryId && ix.activeCat(a.categoryId) && ix.isSub(a.categoryId, a.subId) && !isAdvanceSub(a.categoryId, a.subId) && (a.categoryId !== t.categoryId || a.subId !== t.subId) ? { categoryId: a.categoryId, subId: a.subId } : null;
+      if (t && (fix || cat || setPay)) {
+        const next = { ...t, ...(setPay ? { payment: "card" } : {}), ...(cat ?? {}) };
+        if (fix) await moveExpense(next, want);
+        else await store.putExpense(t.date.slice(0, 7), next);
+      }
+      if (cat) await learn("expense", { ...cat, memo: c.shop }, null, me);
+      Object.assign(c, {
+        status: "skipped",
+        linkedTo: t?.id ?? a.targetId ?? null,
+        paySet: setPay,
+        dateFixedFrom: fix ? t.date : null,
+        fixedTo: fix ? want : null,
+        catFixedFrom: cat ? { categoryId: t.categoryId, subId: t.subId } : null,
+        ...(cat ?? {}),
+        doneAt: new Date().toISOString(),
+        doneBy: me.id,
+      });
       result.skipped++;
       continue;
     }

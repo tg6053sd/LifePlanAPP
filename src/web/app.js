@@ -1233,12 +1233,31 @@ function setCardReview(r) {
   cardRev.data = r;
   // 決定の初期値: 同じ・似た明細があれば「登録しない」、無ければ「登録する」（費目は案のまま）
   const keep = cardRev.dec;
-  cardRev.dec = new Map(r.pending.map((c) => [c.id, keep.get(c.id) ?? { action: c.match === "none" ? "add" : "skip", key: c.guessed ? `${c.categoryId}/${c.subId}` : "", date: c.date, memo: c.shop ?? "", fixDate: c.match === "near" && canFixDate(c) }]));
+  cardRev.dec = new Map(r.pending.map((c) => [c.id, keep.get(c.id) ?? { action: c.match === "none" ? "add" : "skip", key: c.guessed ? `${c.categoryId}/${c.subId}` : "", date: c.date, memo: c.shop ?? "", ...targetDec(c) }]));
   if (state.data) state.data.cardPending = r.pending.length;
 }
 
-// 似た明細で、入力済みの支出の日付をカードの日付に直せるか（MFの取り込みは同じ月の中だけ）
-const canFixDate = (c) => Boolean(c.target && c.target.type !== "advance" && c.target.date !== c.date && (c.target.src !== "mf" || c.target.date.slice(0, 7) === c.date.slice(0, 7)));
+// 「登録しない」でも、入力済みの支出（ママの入力も）の費目・日付を直せる（立替は履歴から直す）
+const canEditTarget = (c) => Boolean(c.target && c.target.type !== "advance");
+// 日付を選べる範囲: カードの日付から前後60日。MFの取り込みは同じ月の中だけ（再取り込みで二重にならないように）
+function targetDateRange(c) {
+  if (c.target?.src === "mf") {
+    const m = c.target.date.slice(0, 7);
+    return [`${m}-01`, shiftDay(`${shiftMonthStr(m, 1)}-01`, -1)];
+  }
+  return [shiftDay(c.date, -60), shiftDay(c.date, 60)];
+}
+// 初期値: 費目は入力済みのまま、日付は似た明細ならカードの日付（選べる範囲なら）
+function targetDec(c) {
+  if (!canEditTarget(c)) return { tKey: "", tDate: "" };
+  const [lo, hi] = targetDateRange(c);
+  return { tKey: `${c.target.categoryId}/${c.target.subId}`, tDate: c.match === "near" && c.date >= lo && c.date <= hi ? c.date : c.target.date };
+}
+const targetChanged = (c, dec) => canEditTarget(c) && (dec.tDate !== c.target.date || dec.tKey !== `${c.target.categoryId}/${c.target.subId}`);
+const shiftMonthStr = (m, n) => {
+  const d = new Date(Date.UTC(Number(m.slice(0, 4)), Number(m.slice(5, 7)) - 1 + n, 1));
+  return d.toISOString().slice(0, 7);
+};
 
 function cardReviewForm(d) {
   if (!cardRev.data) {
@@ -1258,14 +1277,14 @@ function cardReviewForm(d) {
   const opt = (sel, cid, sid, text) => `<option value="${esc(cid + "/" + sid)}" ${sel === `${cid}/${sid}` ? "selected" : ""}>${esc(text)}</option>`;
   const advKey = { cid: ADVANCE_SUB.categoryId, sid: ADVANCE_SUB.subId };
   const investSubs = ix.cats.flatMap((c) => c.subs.filter((x) => x.kind === "invest").map((x) => ({ c, x })));
-  const options = (sel) =>
+  const options = (sel, noAdv = false) =>
     `<option value="" ${sel ? "" : "selected"} disabled>分類・費目を選んでください</option>` +
     ix.cats
       .map((c) => [c, c.subs.filter((x) => x.kind !== "invest" && !isAdvanceSub(c.id, x.id))])
       .filter(([, subs]) => subs.length)
       .map(([c, subs]) => `<optgroup label="${esc(c.icon + " " + c.name)}">${subs.map((x) => opt(sel, c.id, x.id, `${c.name} › ${x.name}`)).join("")}</optgroup>`)
       .join("") +
-    `<optgroup label="🔁 立替">${opt(sel, advKey.cid, advKey.sid, "立替（あとで戻る・支出に入れない）")}</optgroup>` +
+    (noAdv ? "" : `<optgroup label="🔁 立替">${opt(sel, advKey.cid, advKey.sid, "立替（あとで戻る・支出に入れない）")}</optgroup>`) +
     (investSubs.length ? `<optgroup label="📈 投資">${investSubs.map(({ c, x }) => opt(sel, c.id, x.id, `投資 › ${x.name}`)).join("")}</optgroup>` : "");
   const MATCH = {
     same: ["same", "✅ 同じ明細が入力済み"],
@@ -1291,16 +1310,21 @@ function cardReviewForm(d) {
         <label><span class="muted">日付</span><input type="date" data-crdate="${esc(c.id)}" value="${esc(dec.date)}" min="${shiftDay(c.date, -60)}" max="${shiftDay(c.date, 60)}"></label>
         <label><span class="muted">メモ</span><input type="text" data-crmemo="${esc(c.id)}" value="${esc(dec.memo)}" maxlength="100" placeholder="メモ（空でもよい）"></label>
       </div>${dec.date !== c.date ? `<small class="muted">明細の日付 ${md(c.date)} を ${md(dec.date)} に直して登録します</small>` : ""}`
-          : dec.action === "skip" && canFixDate(c)
-            ? `<label class="cr-fix"><input type="checkbox" data-crfix="${esc(c.id)}" ${dec.fixDate ? "checked" : ""}> 入力済みの日付 ${md(t.date)} を、カードの日付 ${md(c.date)} に直す</label>`
+          : dec.action === "skip" && canEditTarget(c)
+            ? `<div class="cr-fixbox">
+        <small class="muted">入力済みの支出を直せます（二重には登録しません）</small>
+        <select class="cr-cat" data-crtcat="${esc(c.id)}" aria-label="入力済みの支出の分類・費目">${options(dec.tKey, true)}</select>
+        <div class="cr-edit"><label><span class="muted">日付</span><input type="date" data-crtdate="${esc(c.id)}" value="${esc(dec.tDate)}" min="${targetDateRange(c)[0]}" max="${targetDateRange(c)[1]}"></label></div>
+        ${targetChanged(c, dec) ? `<small class="cr-change">→ ${[dec.tDate !== t.date ? `日付 ${md(t.date)} → ${md(dec.tDate)}` : "", dec.tKey !== `${t.categoryId}/${t.subId}` ? `費目 ${label(t.categoryId, t.subId)} → ${label(...splitCatKey(dec.tKey))}` : ""].filter(Boolean).join("、")} に直します</small>` : ""}
+      </div>`
             : ""
       }
-      <button class="ghost small cr-one" data-crone="${esc(c.id)}" ${cardRev.busy || (dec.action === "add" && !dec.key) ? "disabled" : ""}>この1件だけ反映（${dec.action === "add" ? "登録する" : dec.fixDate && canFixDate(c) ? "登録しない・日付を直す" : "登録しない"}）</button>
+      <button class="ghost small cr-one" data-crone="${esc(c.id)}" ${cardRev.busy || (dec.action === "add" && !dec.key) ? "disabled" : ""}>この1件だけ反映（${dec.action === "add" ? "登録する" : targetChanged(c, dec) ? "登録しない・入力済みを直す" : "登録しない"}）</button>
     </div>`;
   };
   const adds = pending.filter((c) => cardRev.dec.get(c.id).action === "add").length;
   const unchosen = pending.filter((c) => cardRev.dec.get(c.id).action === "add" && !cardRev.dec.get(c.id).key).length;
-  const doneRow = (c) => `<div class="cr-done"><span class="num">${md(c.date)}</span><span class="cr-shop">${esc(c.shop)}</span><span class="num">${yen(c.amount)}</span><span class="muted">${c.status === "skipped" && c.dateFixedFrom ? `登録しない（入力済みの日付を ${md(c.dateFixedFrom)} → ${md(c.date)} に直した）` : c.status === "added" ? `登録 ${label(c.categoryId, c.subId)}${c.entryDate && c.entryDate !== c.date ? `（${md(c.entryDate)}に直した）` : ""}${c.entryMemo != null && c.entryMemo !== c.shop ? `「${esc(c.entryMemo)}」` : ""}` : "登録しない"}</span><button class="ghost small" data-crundo="${esc(c.id)}">戻す</button></div>`;
+  const doneRow = (c) => `<div class="cr-done"><span class="num">${md(c.date)}</span><span class="cr-shop">${esc(c.shop)}</span><span class="num">${yen(c.amount)}</span><span class="muted">${c.status === "skipped" && (c.dateFixedFrom || c.catFixedFrom) ? `登録しない（入力済みを直した: ${[c.dateFixedFrom ? `日付 ${md(c.dateFixedFrom)} → ${md(c.fixedTo ?? c.date)}` : "", c.catFixedFrom ? `費目 → ${label(c.categoryId, c.subId)}` : ""].filter(Boolean).join("、")}）` : c.status === "added" ? `登録 ${label(c.categoryId, c.subId)}${c.entryDate && c.entryDate !== c.date ? `（${md(c.entryDate)}に直した）` : ""}${c.entryMemo != null && c.entryMemo !== c.shop ? `「${esc(c.entryMemo)}」` : ""}` : "登録しない"}</span><button class="ghost small" data-crundo="${esc(c.id)}">戻す</button></div>`;
   return `
     <section class="card">
       <h2>💳 カード明細の確認（パパだけ）</h2>
@@ -1345,9 +1369,16 @@ function bindCardReview() {
       redraw();
     })
   );
-  app.querySelectorAll("[data-crfix]").forEach((el) =>
+  app.querySelectorAll("[data-crtcat]").forEach((el) =>
     el.addEventListener("change", () => {
-      cardRev.dec.get(el.dataset.crfix).fixDate = el.checked;
+      cardRev.dec.get(el.dataset.crtcat).tKey = el.value;
+      redraw();
+    })
+  );
+  app.querySelectorAll("[data-crtdate]").forEach((el) =>
+    el.addEventListener("change", () => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(el.value)) return;
+      cardRev.dec.get(el.dataset.crtdate).tDate = el.value;
       redraw();
     })
   );
@@ -1369,8 +1400,14 @@ function bindCardReview() {
   };
   const itemOf = (c) => {
     const dec = cardRev.dec.get(c.id);
+    const target = { id: c.id, action: dec.action, targetId: c.target?.id ?? null };
+    if (dec.action === "skip") {
+      if (!targetChanged(c, dec)) return target;
+      const [categoryId, subId] = splitCatKey(dec.tKey);
+      return { ...target, categoryId, subId, date: dec.tDate };
+    }
     const [categoryId, subId] = splitCatKey(dec.key);
-    return { id: c.id, action: dec.action, categoryId, subId, targetId: c.target?.id ?? null, date: dec.date, memo: dec.memo, fixDate: dec.action === "skip" && dec.fixDate && canFixDate(c) };
+    return { ...target, categoryId, subId, date: dec.date, memo: dec.memo };
   };
   const done = (r) => `反映しました: 登録 ${r.added}件・登録しない ${r.skipped}件`;
   $("#cr-apply")?.addEventListener("click", () => send(cardRev.data.pending.map(itemOf), done));

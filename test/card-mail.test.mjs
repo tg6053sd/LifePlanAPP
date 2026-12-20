@@ -147,6 +147,35 @@ test("似た明細は、入力済みの支出の日付をカードの日付に�
   await decide(p, [{ id: c.id, action: "undo" }]);
 });
 
+test("登録しないで、入力済みの支出（ママの入力）の費目と日付を直す。戻すと元どおり", async () => {
+  const w = await login("wife");
+  const p = await login("husband");
+  const mama = (await call("POST", "/api/expenses", { token: w, body: { amount: 5555, categoryId: "food", memo: "", date: "2031-08-10" } })).data.expense;
+  await send([{ id: "g1", subject: "x", body: mailNow("2031/08/10", "テストホームセンター", "5,555") }]);
+  const c = (await review(p)).pending.find((x) => x.shop === "テストホームセンター");
+  assert.equal(c.match, "same");
+  const ap = await decide(p, [{ id: c.id, action: "skip", targetId: mama.id, categoryId: "daily", subId: "日用品", date: "2031-08-09" }]);
+  assert.equal(ap.data.skipped, 1);
+  assert.equal(ap.data.added, 0);
+  const all = (await call("GET", "/api/month", { token: p, q: { m: "2031-08" } })).data.expenses;
+  assert.equal(all.filter((x) => x.amount === 5555).length, 1); // 二重にならない
+  const e = all.find((x) => x.id === mama.id);
+  assert.equal(e.categoryId, "daily");
+  assert.equal(e.subId, "日用品");
+  assert.equal(e.date, "2031-08-09");
+  assert.equal(e.payment, "card");
+  assert.equal(e.by, "wife");
+  await decide(p, [{ id: c.id, action: "undo" }]);
+  const back = (await call("GET", "/api/month", { token: p, q: { m: "2031-08" } })).data.expenses.find((x) => x.id === mama.id);
+  assert.equal(back.categoryId, "food");
+  assert.equal(back.date, "2031-08-10");
+  assert.equal(back.payment, null);
+  // 立替の費目には付け替えない（費目はそのまま）
+  await decide(p, [{ id: c.id, action: "skip", targetId: mama.id, categoryId: "special", subId: "立替払い" }]);
+  assert.equal((await call("GET", "/api/month", { token: p, q: { m: "2031-08" } })).data.expenses.find((x) => x.id === mama.id).categoryId, "food");
+  await decide(p, [{ id: c.id, action: "undo" }]);
+});
+
 test("ママには確認待ちが見えず、確認画面も使えない", async () => {
   const w = await login("wife");
   const m = await call("GET", "/api/month", { token: w, q: { m: "2031-03" } });

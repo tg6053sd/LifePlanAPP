@@ -897,6 +897,7 @@ async function cardReview(q) {
 //   add  … 支出（支払方法=カード、src=card）として登録。立替払いの費目なら立替に
 //          date・memo を送れば、その日付・メモで登録する（無ければ明細の日付・お店の名前）
 //   skip … 登録しない（同じ明細がある）。同じ明細の支払方法が空ならカードにする
+//          fixDate: true なら、入力済みの支出の日付をカードの日付に直す（似た明細で日付が違うとき）
 //   undo … 反映・見送りを取り消して確認待ちに戻す（登録した支出は消す）
 async function applyCardReview(body, me) {
   const list = Array.isArray(body.items) ? body.items.slice(0, 200) : badRequest("items がありません");
@@ -916,21 +917,25 @@ async function applyCardReview(body, me) {
           if (old) await store.deleteRecord(month, prefix, old);
         }
       }
-      if (c.status === "skipped" && c.paySet && c.linkedTo) {
-        const month = c.date.slice(0, 7);
-        const t = (await store.listExpenses(month)).find((x) => x.id === c.linkedTo);
-        if (t?.payment === "card") await store.putExpense(month, { ...t, payment: null });
+      if (c.status === "skipped" && c.linkedTo && (c.paySet || c.dateFixedFrom)) {
+        let t = await findNearExpense(c.linkedTo, c.date);
+        if (t && c.paySet && t.payment === "card") t = { ...t, payment: null };
+        if (t && c.dateFixedFrom && t.date === c.date) await moveExpense(t, c.dateFixedFrom);
+        else if (t) await store.putExpense(t.date.slice(0, 7), t);
       }
-      Object.assign(c, { status: "pending", doneAt: null, doneBy: null, linkedTo: null, paySet: false, entryDate: null, entryMemo: null });
+      Object.assign(c, { status: "pending", doneAt: null, doneBy: null, linkedTo: null, paySet: false, dateFixedFrom: null, entryDate: null, entryMemo: null });
       result.undone++;
       continue;
     }
     if (c.status !== "pending") continue;
     if (a.action === "skip") {
-      const t = a.targetId ? (await store.listExpenses(c.date.slice(0, 7))).find((x) => x.id === a.targetId) : null;
+      const t = a.targetId ? await findNearExpense(a.targetId, c.date) : null;
       const setPay = Boolean(t && t.payment == null);
-      if (setPay) await store.putExpense(c.date.slice(0, 7), { ...t, payment: "card" });
-      Object.assign(c, { status: "skipped", linkedTo: t?.id ?? a.targetId ?? null, paySet: setPay, doneAt: new Date().toISOString(), doneBy: me.id });
+      // マネーフォワードの取り込み明細は、再取り込みで二重にならないよう同じ月の中でだけ直す
+      const fix = Boolean(t && a.fixDate === true && t.date !== c.date && (t.src !== "mf" || t.date.slice(0, 7) === c.date.slice(0, 7)));
+      if (fix) await moveExpense({ ...t, ...(setPay ? { payment: "card" } : {}) }, c.date);
+      else if (setPay) await store.putExpense(t.date.slice(0, 7), { ...t, payment: "card" });
+      Object.assign(c, { status: "skipped", linkedTo: t?.id ?? a.targetId ?? null, paySet: setPay, dateFixedFrom: fix ? t.date : null, doneAt: new Date().toISOString(), doneBy: me.id });
       result.skipped++;
       continue;
     }
@@ -955,6 +960,26 @@ async function applyCardReview(body, me) {
   }
   await saveQueue(queue);
   return { ...result, ...(await cardReview()) };
+}
+
+// カードの明細に当たった支出を探す（突合は前後3日なので、月をまたぐことがある）
+async function findNearExpense(id, date) {
+  const months = [...new Set([-3, 0, 3].map((n) => new Date(Date.parse(`${date}T00:00:00Z`) + n * 86400_000).toISOString().slice(0, 7)))];
+  for (const m of months) {
+    const t = (await store.listExpenses(m)).find((x) => x.id === id);
+    if (t) return t;
+  }
+  return null;
+}
+// 支出の日付を変える（月が変わるなら、その月へ移す）
+async function moveExpense(t, date) {
+  const from = t.date.slice(0, 7);
+  const to = date.slice(0, 7);
+  if (from !== to) {
+    await budgetFor(to);
+    await store.deleteExpense(from, t.id);
+  }
+  await store.putExpense(to, { ...t, date });
 }
 
 function okEntryDate(v, base) {

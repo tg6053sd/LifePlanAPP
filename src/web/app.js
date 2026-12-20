@@ -1233,9 +1233,12 @@ function setCardReview(r) {
   cardRev.data = r;
   // 決定の初期値: 同じ・似た明細があれば「登録しない」、無ければ「登録する」（費目は案のまま）
   const keep = cardRev.dec;
-  cardRev.dec = new Map(r.pending.map((c) => [c.id, keep.get(c.id) ?? { action: c.match === "none" ? "add" : "skip", key: c.guessed ? `${c.categoryId}/${c.subId}` : "", date: c.date, memo: c.shop ?? "" }]));
+  cardRev.dec = new Map(r.pending.map((c) => [c.id, keep.get(c.id) ?? { action: c.match === "none" ? "add" : "skip", key: c.guessed ? `${c.categoryId}/${c.subId}` : "", date: c.date, memo: c.shop ?? "", fixDate: c.match === "near" && canFixDate(c) }]));
   if (state.data) state.data.cardPending = r.pending.length;
 }
+
+// 似た明細で、入力済みの支出の日付をカードの日付に直せるか（MFの取り込みは同じ月の中だけ）
+const canFixDate = (c) => Boolean(c.target && c.target.type !== "advance" && c.target.date !== c.date && (c.target.src !== "mf" || c.target.date.slice(0, 7) === c.date.slice(0, 7)));
 
 function cardReviewForm(d) {
   if (!cardRev.data) {
@@ -1288,13 +1291,16 @@ function cardReviewForm(d) {
         <label><span class="muted">日付</span><input type="date" data-crdate="${esc(c.id)}" value="${esc(dec.date)}" min="${shiftDay(c.date, -60)}" max="${shiftDay(c.date, 60)}"></label>
         <label><span class="muted">メモ</span><input type="text" data-crmemo="${esc(c.id)}" value="${esc(dec.memo)}" maxlength="100" placeholder="メモ（空でもよい）"></label>
       </div>${dec.date !== c.date ? `<small class="muted">明細の日付 ${md(c.date)} を ${md(dec.date)} に直して登録します</small>` : ""}`
-          : ""
+          : dec.action === "skip" && canFixDate(c)
+            ? `<label class="cr-fix"><input type="checkbox" data-crfix="${esc(c.id)}" ${dec.fixDate ? "checked" : ""}> 入力済みの日付 ${md(t.date)} を、カードの日付 ${md(c.date)} に直す</label>`
+            : ""
       }
+      <button class="ghost small cr-one" data-crone="${esc(c.id)}" ${cardRev.busy || (dec.action === "add" && !dec.key) ? "disabled" : ""}>この1件だけ反映（${dec.action === "add" ? "登録する" : dec.fixDate && canFixDate(c) ? "登録しない・日付を直す" : "登録しない"}）</button>
     </div>`;
   };
   const adds = pending.filter((c) => cardRev.dec.get(c.id).action === "add").length;
   const unchosen = pending.filter((c) => cardRev.dec.get(c.id).action === "add" && !cardRev.dec.get(c.id).key).length;
-  const doneRow = (c) => `<div class="cr-done"><span class="num">${md(c.date)}</span><span class="cr-shop">${esc(c.shop)}</span><span class="num">${yen(c.amount)}</span><span class="muted">${c.status === "added" ? `登録 ${label(c.categoryId, c.subId)}${c.entryDate && c.entryDate !== c.date ? `（${md(c.entryDate)}に直した）` : ""}${c.entryMemo != null && c.entryMemo !== c.shop ? `「${esc(c.entryMemo)}」` : ""}` : "登録しない"}</span><button class="ghost small" data-crundo="${esc(c.id)}">戻す</button></div>`;
+  const doneRow = (c) => `<div class="cr-done"><span class="num">${md(c.date)}</span><span class="cr-shop">${esc(c.shop)}</span><span class="num">${yen(c.amount)}</span><span class="muted">${c.status === "skipped" && c.dateFixedFrom ? `登録しない（入力済みの日付を ${md(c.dateFixedFrom)} → ${md(c.date)} に直した）` : c.status === "added" ? `登録 ${label(c.categoryId, c.subId)}${c.entryDate && c.entryDate !== c.date ? `（${md(c.entryDate)}に直した）` : ""}${c.entryMemo != null && c.entryMemo !== c.shop ? `「${esc(c.entryMemo)}」` : ""}` : "登録しない"}</span><button class="ghost small" data-crundo="${esc(c.id)}">戻す</button></div>`;
   return `
     <section class="card">
       <h2>💳 カード明細の確認（パパだけ）</h2>
@@ -1303,7 +1309,7 @@ function cardReviewForm(d) {
           ? `<p class="muted note">利用通知メールの明細です。すでに入力された支出（ママ・パパの手入力、マネーフォワードの取り込み）と、<b>同じ金額・3日以内</b>のものを自動で探しました。決め方を確かめて「反映」を押すと家計簿に入ります。</p>
         ${pending.map(row).join("")}
         ${unchosen ? `<p class="note cr-need">登録する明細のうち${unchosen}件は、分類・費目を選んでください。</p>` : ""}
-        <button class="primary" id="cr-apply" ${cardRev.busy || unchosen ? "disabled" : ""}>${pending.length}件を反映（登録 ${adds}件・登録しない ${pending.length - adds}件）</button>`
+        <button class="primary" id="cr-apply" ${cardRev.busy || unchosen ? "disabled" : ""}>まとめて${pending.length}件を反映（登録 ${adds}件・登録しない ${pending.length - adds}件）</button>`
           : `<p class="empty">確認待ちの明細はありません。</p>`
       }
       ${cardRev.msg ? `<p class="note">${esc(cardRev.msg)}</p>` : ""}
@@ -1339,6 +1345,12 @@ function bindCardReview() {
       redraw();
     })
   );
+  app.querySelectorAll("[data-crfix]").forEach((el) =>
+    el.addEventListener("change", () => {
+      cardRev.dec.get(el.dataset.crfix).fixDate = el.checked;
+      redraw();
+    })
+  );
   app.querySelectorAll("[data-crmemo]").forEach((el) => el.addEventListener("input", () => (cardRev.dec.get(el.dataset.crmemo).memo = el.value)));
   const send = async (items, msg) => {
     cardRev.busy = true;
@@ -1355,14 +1367,19 @@ function bindCardReview() {
       redraw();
     }
   };
-  $("#cr-apply")?.addEventListener("click", () => {
-    const items = cardRev.data.pending.map((c) => {
-      const dec = cardRev.dec.get(c.id);
-      const [categoryId, subId] = splitCatKey(dec.key);
-      return { id: c.id, action: dec.action, categoryId, subId, targetId: c.target?.id ?? null, date: dec.date, memo: dec.memo };
-    });
-    send(items, (r) => `反映しました: 登録 ${r.added}件・登録しない ${r.skipped}件`);
-  });
+  const itemOf = (c) => {
+    const dec = cardRev.dec.get(c.id);
+    const [categoryId, subId] = splitCatKey(dec.key);
+    return { id: c.id, action: dec.action, categoryId, subId, targetId: c.target?.id ?? null, date: dec.date, memo: dec.memo, fixDate: dec.action === "skip" && dec.fixDate && canFixDate(c) };
+  };
+  const done = (r) => `反映しました: 登録 ${r.added}件・登録しない ${r.skipped}件`;
+  $("#cr-apply")?.addEventListener("click", () => send(cardRev.data.pending.map(itemOf), done));
+  app.querySelectorAll("[data-crone]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const c = cardRev.data.pending.find((x) => x.id === b.dataset.crone);
+      if (c) send([itemOf(c)], (r) => `${c.shop || "明細"}を反映しました（${r.added ? "登録" : "登録しない"}）`);
+    })
+  );
   app.querySelectorAll("[data-crundo]").forEach((b) => b.addEventListener("click", () => send([{ id: b.dataset.crundo, action: "undo" }], () => "確認待ちに戻しました")));
   bindCardAuto();
 }

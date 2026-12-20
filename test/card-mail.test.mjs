@@ -113,6 +113,40 @@ test("登録するときに日付を直し、メモを入れられる（月を�
   await decide(p, [{ id: c.id, action: "undo" }]);
 });
 
+test("似た明細は、入力済みの支出の日付をカードの日付に直せる（月またぎ・戻す）。1件ずつ反映できる", async () => {
+  const w = await login("wife");
+  const p = await login("husband");
+  const mama = (await call("POST", "/api/expenses", { token: w, body: { amount: 777, categoryId: "food", memo: "八百屋", date: "2031-07-01" } })).data.expense;
+  await send([
+    { id: "f1", subject: "x", body: mailNow("2031/06/29", "テスト八百屋", "777") },
+    { id: "f2", subject: "x", body: mailNow("2031/06/29", "テスト文具", "330") },
+  ]);
+  const rv = await review(p);
+  const c = rv.pending.find((x) => x.shop === "テスト八百屋");
+  assert.equal(c.match, "near");
+  // 1件だけ反映。もう1件は確認待ちに残る
+  const ap = await decide(p, [{ id: c.id, action: "skip", targetId: c.target.id, fixDate: true }]);
+  assert.equal(ap.data.skipped, 1);
+  assert.ok(ap.data.pending.some((x) => x.shop === "テスト文具"));
+  const month = async (m) => (await call("GET", "/api/month", { token: p, q: { m } })).data.expenses.find((x) => x.id === mama.id);
+  assert.equal(await month("2031-07"), undefined);
+  const moved = await month("2031-06");
+  assert.equal(moved.date, "2031-06-29");
+  assert.equal(moved.payment, "card");
+  assert.equal(moved.memo, "八百屋");
+  assert.equal(ap.data.done.find((x) => x.id === c.id).dateFixedFrom, "2031-07-01");
+  // 戻すと日付も支払方法も元どおり
+  await decide(p, [{ id: c.id, action: "undo" }]);
+  assert.equal(await month("2031-06"), undefined);
+  const back = await month("2031-07");
+  assert.equal(back.date, "2031-07-01");
+  assert.equal(back.payment, null);
+  // fixDate なしなら日付はそのまま
+  await decide(p, [{ id: c.id, action: "skip", targetId: c.target.id }]);
+  assert.equal((await month("2031-07")).date, "2031-07-01");
+  await decide(p, [{ id: c.id, action: "undo" }]);
+});
+
 test("ママには確認待ちが見えず、確認画面も使えない", async () => {
   const w = await login("wife");
   const m = await call("GET", "/api/month", { token: w, q: { m: "2031-03" } });

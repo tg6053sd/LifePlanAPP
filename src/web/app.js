@@ -1233,7 +1233,7 @@ function setCardReview(r) {
   cardRev.data = r;
   // 決定の初期値: 同じ・似た明細があれば「登録しない」、無ければ「登録する」（費目は案のまま）
   const keep = cardRev.dec;
-  cardRev.dec = new Map(r.pending.map((c) => [c.id, keep.get(c.id) ?? { action: c.match === "none" ? "add" : "skip", key: c.guessed ? `${c.categoryId}/${c.subId}` : "" }]));
+  cardRev.dec = new Map(r.pending.map((c) => [c.id, keep.get(c.id) ?? { action: c.match === "none" ? "add" : "skip", key: c.guessed ? `${c.categoryId}/${c.subId}` : "", date: c.date, memo: c.shop ?? "" }]));
   if (state.data) state.data.cardPending = r.pending.length;
 }
 
@@ -1281,12 +1281,20 @@ function cardReviewForm(d) {
         <button type="button" role="radio" data-crdec="${esc(c.id)}:add" aria-pressed="${dec.action === "add"}">登録する</button>
         <button type="button" role="radio" data-crdec="${esc(c.id)}:skip" aria-pressed="${dec.action === "skip"}">登録しない</button>
       </div>
-      ${dec.action === "add" ? `<select class="cr-cat" data-crcat="${esc(c.id)}" aria-label="分類・費目">${options(dec.key)}</select>${c.guessed ? "" : `<small class="muted">お店から費目が分からなかったので選んでください（次から覚えます）</small>`}` : ""}
+      ${
+        dec.action === "add"
+          ? `<select class="cr-cat" data-crcat="${esc(c.id)}" aria-label="分類・費目">${options(dec.key)}</select>${c.guessed ? "" : `<small class="muted">お店から費目が分からなかったので選んでください（次から覚えます）</small>`}
+      <div class="cr-edit">
+        <label><span class="muted">日付</span><input type="date" data-crdate="${esc(c.id)}" value="${esc(dec.date)}" min="${shiftDay(c.date, -60)}" max="${shiftDay(c.date, 60)}"></label>
+        <label><span class="muted">メモ</span><input type="text" data-crmemo="${esc(c.id)}" value="${esc(dec.memo)}" maxlength="100" placeholder="メモ（空でもよい）"></label>
+      </div>${dec.date !== c.date ? `<small class="muted">明細の日付 ${md(c.date)} を ${md(dec.date)} に直して登録します</small>` : ""}`
+          : ""
+      }
     </div>`;
   };
   const adds = pending.filter((c) => cardRev.dec.get(c.id).action === "add").length;
   const unchosen = pending.filter((c) => cardRev.dec.get(c.id).action === "add" && !cardRev.dec.get(c.id).key).length;
-  const doneRow = (c) => `<div class="cr-done"><span class="num">${md(c.date)}</span><span class="cr-shop">${esc(c.shop)}</span><span class="num">${yen(c.amount)}</span><span class="muted">${c.status === "added" ? `登録 ${label(c.categoryId, c.subId)}` : "登録しない"}</span><button class="ghost small" data-crundo="${esc(c.id)}">戻す</button></div>`;
+  const doneRow = (c) => `<div class="cr-done"><span class="num">${md(c.date)}</span><span class="cr-shop">${esc(c.shop)}</span><span class="num">${yen(c.amount)}</span><span class="muted">${c.status === "added" ? `登録 ${label(c.categoryId, c.subId)}${c.entryDate && c.entryDate !== c.date ? `（${md(c.entryDate)}に直した）` : ""}${c.entryMemo != null && c.entryMemo !== c.shop ? `「${esc(c.entryMemo)}」` : ""}` : "登録しない"}</span><button class="ghost small" data-crundo="${esc(c.id)}">戻す</button></div>`;
   return `
     <section class="card">
       <h2>💳 カード明細の確認（パパだけ）</h2>
@@ -1323,6 +1331,15 @@ function bindCardReview() {
       redraw();
     })
   );
+  // 日付は変えたら案内を出し直す。メモは打っている途中で描き直さない
+  app.querySelectorAll("[data-crdate]").forEach((el) =>
+    el.addEventListener("change", () => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(el.value)) return;
+      cardRev.dec.get(el.dataset.crdate).date = el.value;
+      redraw();
+    })
+  );
+  app.querySelectorAll("[data-crmemo]").forEach((el) => el.addEventListener("input", () => (cardRev.dec.get(el.dataset.crmemo).memo = el.value)));
   const send = async (items, msg) => {
     cardRev.busy = true;
     redraw();
@@ -1342,13 +1359,16 @@ function bindCardReview() {
     const items = cardRev.data.pending.map((c) => {
       const dec = cardRev.dec.get(c.id);
       const [categoryId, subId] = splitCatKey(dec.key);
-      return { id: c.id, action: dec.action, categoryId, subId, targetId: c.target?.id ?? null };
+      return { id: c.id, action: dec.action, categoryId, subId, targetId: c.target?.id ?? null, date: dec.date, memo: dec.memo };
     });
     send(items, (r) => `反映しました: 登録 ${r.added}件・登録しない ${r.skipped}件`);
   });
   app.querySelectorAll("[data-crundo]").forEach((b) => b.addEventListener("click", () => send([{ id: b.dataset.crundo, action: "undo" }], () => "確認待ちに戻しました")));
   bindCardAuto();
 }
+
+// "YYYY-MM-DD" を n 日ずらす
+const shiftDay = (d, n) => new Date(Date.parse(`${d}T00:00:00Z`) + n * 86400_000).toISOString().slice(0, 10);
 
 const splitCatKey = (k) => {
   const i = k.indexOf("/");

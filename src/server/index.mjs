@@ -893,8 +893,9 @@ async function cardReview(q) {
   return { pending, done, status: (await store.getDoc("CARD", "STATUS")) ?? null };
 }
 
-// 確認画面の決定を反映する。items: [{ id, action: "add" | "skip" | "undo", categoryId, subId }]
+// 確認画面の決定を反映する。items: [{ id, action: "add" | "skip" | "undo", categoryId, subId, date, memo }]
 //   add  … 支出（支払方法=カード、src=card）として登録。立替払いの費目なら立替に
+//          date・memo を送れば、その日付・メモで登録する（無ければ明細の日付・お店の名前）
 //   skip … 登録しない（同じ明細がある）。同じ明細の支払方法が空ならカードにする
 //   undo … 反映・見送りを取り消して確認待ちに戻す（登録した支出は消す）
 async function applyCardReview(body, me) {
@@ -909,7 +910,7 @@ async function applyCardReview(body, me) {
     if (a.action === "undo") {
       if (c.status === "pending") continue;
       if (c.status === "added") {
-        const month = c.date.slice(0, 7);
+        const month = (c.entryDate ?? c.date).slice(0, 7);
         for (const prefix of [PREFIX.expense, PREFIX.advance]) {
           const old = (await store.listRecords(month, prefix)).find((x) => x.id === c.id);
           if (old) await store.deleteRecord(month, prefix, old);
@@ -920,7 +921,7 @@ async function applyCardReview(body, me) {
         const t = (await store.listExpenses(month)).find((x) => x.id === c.linkedTo);
         if (t?.payment === "card") await store.putExpense(month, { ...t, payment: null });
       }
-      Object.assign(c, { status: "pending", doneAt: null, doneBy: null, linkedTo: null, paySet: false });
+      Object.assign(c, { status: "pending", doneAt: null, doneBy: null, linkedTo: null, paySet: false, entryDate: null, entryMemo: null });
       result.undone++;
       continue;
     }
@@ -939,18 +940,27 @@ async function applyCardReview(body, me) {
     const categoryId = adv || ix.activeCat(a.categoryId) ? a.categoryId : c.categoryId;
     if (!adv && !ix.activeCat(categoryId)) badRequest("分類を選び直してください");
     const subId = adv ? a.subId : a.subId != null && ix.isSub(categoryId, a.subId) ? a.subId : categoryId === c.categoryId && ix.isSub(categoryId, c.subId) ? c.subId : ix.defaultSub(categoryId);
-    const month = c.date.slice(0, 7);
+    // 日付は直せる（利用通知の日付と実際の日付がずれることがある）。明細の日付から前後60日まで
+    const date = okEntryDate(a.date, c.date) ? a.date : c.date;
+    const memo = a.memo == null ? c.shop : String(a.memo).trim().slice(0, 100);
+    const month = date.slice(0, 7);
     await budgetFor(month);
-    const e = { id: c.id, amount: c.amount, categoryId, subId, payment: "card", memo: c.shop, date: c.date, by: c.by, createdAt: new Date().toISOString(), src: "card" };
+    const e = { id: c.id, amount: c.amount, categoryId, subId, payment: "card", memo, date, by: c.by, createdAt: new Date().toISOString(), src: "card" };
     if (isAdvanceSub(categoryId, subId)) await store.putRecord(month, PREFIX.advance, { ...e, type: "advance", dir: e.amount < 0 ? "back" : "out", amount: Math.abs(e.amount) });
     else await store.putExpense(month, e);
     // 選び直した費目は、お店の名前と結びつけて覚える（次からの案になる）
     if (categoryId !== c.categoryId || subId !== c.subId || !c.guessed) await learn("expense", { categoryId, subId, memo: c.shop }, null, me);
-    Object.assign(c, { status: "added", categoryId, subId, doneAt: new Date().toISOString(), doneBy: me.id });
+    Object.assign(c, { status: "added", categoryId, subId, entryDate: date, entryMemo: memo, doneAt: new Date().toISOString(), doneBy: me.id });
     result.added++;
   }
   await saveQueue(queue);
   return { ...result, ...(await cardReview()) };
+}
+
+function okEntryDate(v, base) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v ?? "")) return false;
+  const t = Date.parse(`${v}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === v && Math.abs(t - Date.parse(`${base}T00:00:00Z`)) <= 60 * 86400_000;
 }
 
 // ---- 毎月の支払い ----

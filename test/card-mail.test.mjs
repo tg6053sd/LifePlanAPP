@@ -90,6 +90,29 @@ test("メールはすぐ支出にせず確認待ちに入れる。同じメー�
   assert.equal(e.length, 0);
 });
 
+test("登録するときに日付を直し、メモを入れられる（月をまたいでも戻せる）", async () => {
+  const p = await login("husband");
+  await send([{ id: "d1", subject: "x", body: mailNow("2031/04/01", "テストベーカリー", "640") }]);
+  const c = (await review(p)).pending.find((x) => x.shop === "テストベーカリー");
+  const ap = await decide(p, [{ id: c.id, action: "add", categoryId: "food", subId: "食料品", date: "2031-03-30", memo: "  パン（子供の朝ごはん）  " }]);
+  assert.equal(ap.data.added, 1);
+  assert.equal((await call("GET", "/api/month", { token: p, q: { m: "2031-04" } })).data.expenses.filter((e) => e.id === c.id).length, 0);
+  let e = (await call("GET", "/api/month", { token: p, q: { m: "2031-03" } })).data.expenses.find((x) => x.id === c.id);
+  assert.equal(e.date, "2031-03-30");
+  assert.equal(e.memo, "パン（子供の朝ごはん）");
+  const done = ap.data.done.find((x) => x.id === c.id);
+  assert.equal(done.entryDate, "2031-03-30");
+  await decide(p, [{ id: c.id, action: "undo" }]);
+  e = (await call("GET", "/api/month", { token: p, q: { m: "2031-03" } })).data.expenses.find((x) => x.id === c.id);
+  assert.equal(e, undefined);
+  // 明細から大きく離れた日付・形の違う日付は使わず、明細の日付で登録する
+  await decide(p, [{ id: c.id, action: "add", categoryId: "food", date: "2030-01-01", memo: "" }]);
+  e = (await call("GET", "/api/month", { token: p, q: { m: "2031-04" } })).data.expenses.find((x) => x.id === c.id);
+  assert.equal(e.date, "2031-04-01");
+  assert.equal(e.memo, "");
+  await decide(p, [{ id: c.id, action: "undo" }]);
+});
+
 test("ママには確認待ちが見えず、確認画面も使えない", async () => {
   const w = await login("wife");
   const m = await call("GET", "/api/month", { token: w, q: { m: "2031-03" } });

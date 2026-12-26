@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { createStore, isBusy, newId } from "./store.mjs";
 import { randomUUID } from "node:crypto";
 import { DEFAULT_CATEGORIES, DEFAULT_FIXED, DEFAULT_INCOME, MEMBERS } from "./defaults.mjs";
-import { checkPasscode, issueToken, verifyToken, cardKey, checkCardKey } from "./auth.mjs";
+import { checkPasscode, issueToken, verifyToken, cardKey, checkCardKey, encryptSecret, decryptSecret } from "./auth.mjs";
 import { parseCardMail } from "../web/card-mail.mjs";
 import { buildGmailScript } from "./gmail-script.mjs";
 import { createHash } from "node:crypto";
@@ -14,6 +14,7 @@ import { createPhotoStore, normalize, matches, cleanItems } from "./receipts.mjs
 import { isPayment, isKind, isAdvanceSub, migrateBudget, migrateExpense, migrateRule, migrateMonth, defaultTree, pruneTree, upgradeKinds, KINDS_VERSION, treeIndex, normalizeBudget, splitByKind, budgetTotal, fixedBudgetTotal } from "../web/categories.mjs";
 import { planImport } from "../web/mf-import.mjs";
 import { validateRecurring, duePayments, dueDate, reminderMessage, validSubscription } from "./recurring.mjs";
+import { fetchMeisai } from "./etc-meisai.mjs";
 import { newVapidKeys, sendPush } from "./webpush.mjs";
 
 // AIでのレシート読み取りは月にこの回数まで（1回 約2.5円 → 120回で約300円）
@@ -45,6 +46,8 @@ export async function handler(event) {
   // 毎朝9時（日本時間）に EventBridge から呼ばれる: 今日が支払日の「毎月の支払い」をパパに通知する。
   // 関数URLからの呼び出しには requestContext が必ずつくので、外からこの形では呼べない
   if (!event?.requestContext && event?.source === "kakeibo.reminder") return await sendReminders();
+  // 1日4回、EventBridge から呼ばれる: ETCの利用明細を取りに行く
+  if (!event?.requestContext && event?.source === "kakeibo.etc") return await syncEtc({ auto: true });
   try {
     return await route(event);
   } catch (err) {
@@ -411,6 +414,25 @@ async function route(event) {
     const status = (await store.getDoc("CARD", "STATUS")) ?? null;
     const by = MEMBERS[q.by] ? q.by : "husband";
     return json(200, { status, script: buildGmailScript({ url, key: cardKey(), by }) });
+  }
+
+  // ETCの自動取り込み（パパだけ）: ようす / ログイン情報の保存（すぐに1回取りに行く） / 今すぐ取りに行く / 登録をやめる
+  if (path === "/api/etc" && ["GET", "PUT", "POST", "DELETE"].includes(method)) {
+    if (!me.admin) throw new HttpError(403, "パパだけが使えます");
+    if (method === "PUT") {
+      const loginId = String(body.loginId ?? "").trim();
+      const password = String(body.password ?? "");
+      if (!/^[\x21-\x7e]{4,12}$/.test(loginId)) badRequest("ユーザーIDは半角4〜12文字です");
+      if (!/^[\x21-\x7e]{8,32}$/.test(password)) badRequest("パスワードは半角8〜32文字です");
+      await store.putDoc("ETC", "LOGIN", { secret: encryptSecret({ loginId, password }), at: new Date().toISOString() });
+      await store.deleteDoc("ETC", "STATUS");
+    }
+    if (method === "DELETE") {
+      await store.deleteDoc("ETC", "LOGIN");
+      await store.deleteDoc("ETC", "STATUS");
+    }
+    if (method === "PUT" || method === "POST") await syncEtc({ auto: false });
+    return json(200, await etcState());
   }
 
   if (method === "PUT" && path === "/api/budget") {
@@ -845,6 +867,109 @@ async function receiveCardMails(body) {
   return result;
 }
 
+// ---- ETCの利用明細（ETC利用照会サービス） ----
+const ETC_SHOP = "ETC高速"; // 費目はこの名前で覚える（区間ごとには覚えない）
+const etcShop = (r) => `${ETC_SHOP} ${[r.from, r.to].filter(Boolean).join("→")}`.trim().slice(0, 60);
+let etcFetch = fetchMeisai;
+export const setEtcFetchForTest = (f) => (etcFetch = f);
+
+async function etcState() {
+  const login = await store.getDoc("ETC", "LOGIN");
+  return { registered: Boolean(login), status: (await store.getDoc("ETC", "STATUS")) ?? null, schedule: process.env.REMINDER_SCHEDULE === "on" };
+}
+
+// 明細を取りに行って確認待ちに入れる。金額が「確認中」から「確定」で変わったら、登録したあとでも直す
+export async function syncEtc({ auto }) {
+  const login = await store.getDoc("ETC", "LOGIN");
+  if (!login) {
+    if (auto) return { skipped: "not registered" };
+    badRequest("先にユーザーIDとパスワードを登録してください");
+  }
+  const prev = (await store.getDoc("ETC", "STATUS")) ?? {};
+  // ID・パスワード違いのまま何度も試すとロックされかねないので、入れ直すまで自動では試さない
+  if (auto && prev.error?.kind === "auth") return { skipped: "auth" };
+  const now = new Date().toISOString();
+  const cred = decryptSecret(login.secret);
+  let rows, error;
+  if (!cred) error = { kind: "auth", message: "合言葉が変わったため、保存したログイン情報を読めません。もう一度入れてください" };
+  else {
+    try {
+      // 金額が確定するのは翌月12日ごろまでなので、月の前半は前の月も見る
+      rows = await etcFetch({ ...cred, prevMonth: Number(todayJst().slice(8, 10)) <= 15 });
+    } catch (e) {
+      error = { kind: e.kind ?? "unknown", message: e.kind ? e.message : "ETCの明細を読み込めませんでした", skeleton: e.skeleton ?? null };
+      console.warn(`ETCの明細を取れませんでした: ${error.kind}`); // 明細の中身はログに出さない
+    }
+  }
+  if (error) {
+    const fails = (prev.fails ?? 0) + 1;
+    await store.putDoc("ETC", "STATUS", { ...prev, triedAt: now, fails, error });
+    // 一時的に止まっているだけのことが多いので、知らせるのは入れ直しが必要なときと、3回続いたときだけ
+    if (auto && (error.kind === "auth" || fails === 3)) await pushTo("husband", { title: "🛣️ ETCの明細を取れませんでした", body: error.message, url: "/?open=card", tag: "etc" });
+    return { error: error.kind };
+  }
+  const r = await receiveEtc(rows);
+  await store.putDoc("ETC", "STATUS", { triedAt: now, okAt: now, fails: 0, error: null, read: rows.length, total: (prev.total ?? 0) + r.queued.length });
+  if (auto && r.queued.length) {
+    const sum = r.queued.reduce((a, x) => a + x.amount, 0);
+    await pushTo("husband", {
+      title: `🛣️ ETC ¥${sum.toLocaleString("ja-JP")}`,
+      body: `${r.queued.length === 1 ? r.queued[0].shop : `${r.queued.length}件の利用`}が確認待ちです`,
+      url: "/?open=card",
+      tag: "etc",
+    });
+  }
+  return { queued: r.queued.length, updated: r.updated };
+}
+
+async function receiveEtc(rows) {
+  const ix = treeIndex(await loadTree());
+  const rules = (await store.listRules()).map(migrateRule);
+  const catIds = ix.cats.filter((c) => c.subs.some((s) => s.kind !== "invest")).map((c) => c.id);
+  const queue = await loadQueue();
+  const byId = new Map(queue.items.map((x) => [x.id, x]));
+  const seen = new Map();
+  const queued = [];
+  let updated = 0;
+  let dirty = false;
+  for (const r of rows) {
+    // 取扱番号は確定で変わることがあるので、出口の日時・出口・カードで見分ける
+    const id = "etc-" + createHash("sha256").update([r.date, r.time, r.to, r.card].join("|")).digest("hex").slice(0, 16);
+    const month = r.date.slice(0, 7);
+    if (!seen.has(month)) seen.set(month, { ids: new Set((await store.getDoc(`CARD#${month}`, "SEEN"))?.ids ?? []), dirty: false });
+    const s = seen.get(month);
+    const old = byId.get(id);
+    if (old && old.amount !== r.amount) {
+      if (old.status === "added") await fixEtcAmount(old, r.amount);
+      old.amount = r.amount;
+      dirty = true;
+      updated++;
+    }
+    if (s.ids.has(id) || old || r.amount <= 0) continue;
+    s.ids.add(id);
+    s.dirty = true;
+    const g = guessCategory({ shop: ETC_SHOP, text: "" }, rules, catIds);
+    const ok = g && ix.activeCat(g.categoryId) && ix.isSub(g.categoryId, g.subId);
+    const categoryId = ok ? g.categoryId : ix.activeCat("other") ? "other" : catIds[0];
+    const item = { id, date: r.date, shop: etcShop(r), learnAs: ETC_SHOP, amount: r.amount, by: "husband", categoryId, subId: ok ? g.subId : ix.defaultSub(categoryId), guessed: Boolean(ok), status: "pending", receivedAt: new Date().toISOString() };
+    queue.items.push(item);
+    queued.push(item);
+    dirty = true;
+  }
+  if (dirty) await saveQueue(queue);
+  for (const [month, s] of seen) if (s.dirty) await store.putDoc(`CARD#${month}`, "SEEN", { ids: [...s.ids].slice(-3000) });
+  return { queued, updated };
+}
+
+// 登録した支出の金額を確定額に直す。履歴で金額を直していたら、そちらを残す
+async function fixEtcAmount(item, amount) {
+  const month = (item.entryDate ?? item.date).slice(0, 7);
+  for (const prefix of [PREFIX.expense, PREFIX.advance]) {
+    const e = (await store.listRecords(month, prefix)).find((x) => x.id === item.id);
+    if (e && e.amount === item.amount) await store.putRecord(month, prefix, { ...e, amount });
+  }
+}
+
 const dayDiff = (a, b) => Math.abs(Date.parse(a) - Date.parse(b)) / 864e5;
 const monthsAround = (date) => [...new Set([-3, 0, 3].map((d) => new Date(Date.parse(date) + d * 864e5).toISOString().slice(0, 7)))];
 
@@ -944,7 +1069,7 @@ async function applyCardReview(body, me) {
         if (fix) await moveExpense(next, want);
         else await store.putExpense(t.date.slice(0, 7), next);
       }
-      if (cat) await learn("expense", { ...cat, memo: c.shop }, null, me);
+      if (cat) await learn("expense", { ...cat, memo: c.learnAs ?? c.shop }, null, me);
       Object.assign(c, {
         status: "skipped",
         linkedTo: t?.id ?? a.targetId ?? null,
@@ -974,7 +1099,7 @@ async function applyCardReview(body, me) {
     if (isAdvanceSub(categoryId, subId)) await store.putRecord(month, PREFIX.advance, { ...e, type: "advance", dir: e.amount < 0 ? "back" : "out", amount: Math.abs(e.amount) });
     else await store.putExpense(month, e);
     // 選び直した費目は、お店の名前と結びつけて覚える（次からの案になる）
-    if (categoryId !== c.categoryId || subId !== c.subId || !c.guessed) await learn("expense", { categoryId, subId, memo: c.shop }, null, me);
+    if (categoryId !== c.categoryId || subId !== c.subId || !c.guessed) await learn("expense", { categoryId, subId, memo: c.learnAs ?? c.shop }, null, me);
     Object.assign(c, { status: "added", categoryId, subId, entryDate: date, entryMemo: memo, doneAt: new Date().toISOString(), doneBy: me.id });
     result.added++;
   }

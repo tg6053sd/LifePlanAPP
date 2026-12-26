@@ -10,6 +10,7 @@
 //   PK = "SETTINGS"       SK = "TREE"                       … 分類・費目と費目の区分（設定画面で変える）
 //   PK = "YEAR#2026"      SK = "SPECIAL"                    … 臨時費の年間予算（費目ごとに月別の金額）
 //   PK = "YEAR#2026"      SK = "INCOME"                     … 収入の予定と実績（パパだけが見る）
+//   PK = "ETC"            SK = "LOGIN" / "STATUS"          … ETC利用照会サービスのログイン情報（合言葉から作った鍵で暗号化）と、最後に取りに行ったようす
 //   PK = "RCPT#2026"      SK = "R#<id>"                     … 保存したレシート1枚（読み込んだ年ごと。写真は S3、ここは日付・店名・金額・品目と支出とのつながり）
 import { randomUUID } from "node:crypto";
 

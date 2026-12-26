@@ -1,5 +1,5 @@
 // オフラインでも画面がすぐ開くように、画面のファイルだけキャッシュする（データは毎回サーバーから）
-const CACHE = "kakeibo-v22";
+const CACHE = "kakeibo-v23";
 const SHELL = ["/", "/app.js", "/receipt-parse.mjs", "/categories.mjs", "/mf-import.mjs", "/receipt.js", "/style.css", "/manifest.webmanifest", "/icon-192.png"];
 
 self.addEventListener("install", (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
@@ -21,7 +21,7 @@ self.addEventListener("fetch", (e) => {
   );
 });
 
-// 毎月の支払いの通知（サーバーが毎朝9時に送る Web Push）
+// 毎月の支払い（毎朝9時）と、ETCの新しい明細の通知（サーバーが送る Web Push）
 self.addEventListener("push", (e) => {
   let m = {};
   try {

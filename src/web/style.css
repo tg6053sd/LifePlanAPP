@@ -535,3 +535,7 @@ input[type="search"] { border: 1.5px solid var(--line); background: var(--card);
 .rc-fields .rc-check { display: flex; align-items: center; gap: 8px; color: inherit; font-size: 15px; }
 .rc-fields .rc-check input { width: 20px; height: 20px; }
 .rc-push { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+
+/* ETCの自動取り込み */
+.etc-f { display: grid; gap: 4px; margin: 10px 0; }
+.etc-f input { width: 100%; }

@@ -1,6 +1,6 @@
 // 夫婦で共有する「合言葉」でログインし、署名つきトークンを端末に保存する簡易認証。
 // 合言葉を変えると、それまでのトークンはすべて無効になる。
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 const TOKEN_DAYS = 180;
 
@@ -46,4 +46,27 @@ export function checkCardKey(input) {
   const a = createHash("sha256").update(String(input ?? "")).digest();
   const b = createHash("sha256").update(want).digest();
   return want.length > 0 && timingSafeEqual(a, b);
+}
+
+// 外部サービスのログイン情報を、合言葉から作った鍵で暗号化して保存する（AES-256-GCM）。
+// 合言葉を変えると読めなくなるので、画面から入れ直してもらう
+const secretKey = () => createHmac("sha256", key()).update("etc-secret-v1").digest();
+
+export function encryptSecret(data) {
+  const iv = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", secretKey(), iv);
+  const body = Buffer.concat([c.update(JSON.stringify(data), "utf8"), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), body]).toString("base64");
+}
+
+/** 復号できなければ null */
+export function decryptSecret(text) {
+  try {
+    const b = Buffer.from(text, "base64");
+    const d = createDecipheriv("aes-256-gcm", secretKey(), b.subarray(0, 12), { authTagLength: 16 });
+    d.setAuthTag(b.subarray(12, 28));
+    return JSON.parse(Buffer.concat([d.update(b.subarray(28)), d.final()]).toString("utf8"));
+  } catch {
+    return null;
+  }
 }

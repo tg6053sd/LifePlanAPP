@@ -212,6 +212,32 @@ Resources:
       Principal: events.amazonaws.com
       SourceArn: !GetAtt ReminderRule.Arn
 
+  # 1日4回（日本時間 7:17・13:17・19:17・23:17）、ETC利用照会サービスの明細を取りに行く。明細は走行の4〜5時間後に出る。
+  # ログイン情報を登録するまでは何もしない。権限は上の通知と同じ（ルール kakeibo-*）
+  EtcRule:
+    Type: AWS::Events::Rule
+    Condition: WantReminder
+    Properties:
+      Name: kakeibo-etc-sync
+      Description: ETCの利用明細を1日4回取りに行く
+      ScheduleExpression: cron(17 4,10,14,22 * * ? *)
+      State: ENABLED
+      Targets:
+        - Id: app
+          Arn: !GetAtt Function.Arn
+          Input: '{"source":"kakeibo.etc"}'
+          # 失敗しても重ねて試さない（次の回で取る）
+          RetryPolicy: { MaximumRetryAttempts: 0, MaximumEventAgeInSeconds: 3600 }
+
+  EtcPermission:
+    Type: AWS::Lambda::Permission
+    Condition: WantReminder
+    Properties:
+      FunctionName: !Ref Function
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt EtcRule.Arn
+
 Outputs:
   AppUrl:
     Description: アプリのURL（iPhoneのSafariで開いて「ホーム画面に追加」）

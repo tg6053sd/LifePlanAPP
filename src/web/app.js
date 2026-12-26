@@ -200,7 +200,7 @@ function render() {
   $('[data-act="prev"]').addEventListener("click", () => shiftMonth(-1));
   $('[data-act="next"]').addEventListener("click", () => shiftMonth(1));
   $('[data-act="add"]')?.addEventListener("click", () => openAdd());
-  $('[data-act="recur"]')?.addEventListener("click", () => openRecur());
+  $('[data-act="recur"]')?.addEventListener("click", () => openFromPush("recur"));
   $('[data-act="card-review"]')?.addEventListener("click", () => {
     state.tab = "settings";
     state.draft = null;
@@ -341,7 +341,7 @@ function entriesHtml(d) {
     }
     return `<div class="exp ${cls}" data-edit="${e.type}:${esc(e.id)}" role="button" tabindex="0" aria-label="直す">
       <span class="ic">${ic}</span>
-      <div class="t"><div>${title}${who}</div><div>${e.receiptId && d.receipts ? `<span class="pay-badge" title="レシートの写真あり">🧾</span>` : ""}${e.src === "card" ? `<span class="pay-badge" title="利用通知メールから自動で記録">💳自動</span>` : pay && e.type !== "income" ? `<span class="pay-badge">${pay.icon}${esc(pay.name)}</span>` : ""}${esc(e.memo) || "&nbsp;"}</div></div>
+      <div class="t"><div>${title}${who}</div><div>${e.receiptId && d.receipts ? `<span class="pay-badge" title="レシートの写真あり">🧾</span>` : ""}${e.src === "card" ? `<span class="pay-badge" title="カード・ETCの明細から自動で記録">💳自動</span>` : pay && e.type !== "income" ? `<span class="pay-badge">${pay.icon}${esc(pay.name)}</span>` : ""}${esc(e.memo) || "&nbsp;"}</div></div>
       <span class="amt num">${amt}</span>
       <button class="del" data-del="${e.type}:${esc(e.id)}" aria-label="削除">✕</button>
     </div>`;
@@ -1214,6 +1214,95 @@ function cardAutoHtml() {
     </details>`;
 }
 
+// ---------------- ETCの自動取り込み（ETC利用照会サービスの明細を、サーバーが1日4回取りに行く） ----------------
+const etc = { data: null, loading: false, busy: false, id: "", pw: "", edit: false };
+
+function loadEtc() {
+  if (etc.loading) return;
+  etc.loading = true;
+  api("/api/etc")
+    .then((r) => (etc.data = r))
+    .catch((e) => toast(e.message, true))
+    .finally(() => {
+      etc.loading = false;
+      if (state.setView === "card") render();
+    });
+}
+
+function etcHtml() {
+  if (!etc.data) {
+    loadEtc();
+    return `<section class="card"><h2>🛣️ ETCの自動取り込み</h2><p class="empty">読み込み中…</p></section>`;
+  }
+  const { registered, status: st, schedule } = etc.data;
+  const when = (iso) => new Date(iso).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  const form = !registered || etc.edit || st?.error?.kind === "auth";
+  return `
+    <details class="card card-setup" ${registered && !st?.error && !openKeys.has("card:etc") ? "" : "open"} data-dk="card:etc">
+      <summary><h2 style="display:inline">🛣️ ETCの自動取り込み</h2></summary>
+      <p class="muted note">ETC利用照会サービスの明細を${schedule ? "1日4回（7時・13時・19時・23時すぎ）" : ""}自動で取りに行き、上の確認待ちに入れます。明細が出るのは走行の4〜5時間後です。</p>
+      ${st?.okAt ? `<p class="note">✅ 最後に取れた: ${when(st.okAt)}（これまでに${st.total ?? 0}件）</p>` : ""}
+      ${st?.error ? `<div class="imp-warn"><b>${esc(st.error.message)}</b><small>${when(st.triedAt)} に試しました</small>${st.error.skeleton ? `<button class="ghost small" id="etc-skel">画面のつくりをコピー</button><small>数字と表の中の文字は伏せてあります。Claude に貼り付ければ直せます。</small>` : ""}</div>` : ""}
+      ${registered && !st ? `<p class="note">登録済みです。まだ取りに行っていません。</p>` : ""}
+      ${
+        form
+          ? `<label class="etc-f"><span class="muted">ユーザーID</span><input type="text" id="etc-id" value="${esc(etc.id)}" maxlength="12" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></label>
+      <label class="etc-f"><span class="muted">パスワード</span><input type="password" id="etc-pw" value="${esc(etc.pw)}" maxlength="32" autocomplete="off"></label>
+      <button class="primary" id="etc-save" ${etc.busy ? "disabled" : ""}>${etc.busy ? "明細を取りに行っています…" : "登録して、すぐに試す"}</button>
+      <p class="muted note">まだの方は <a href="https://www.etc-meisai.jp/" target="_blank" rel="noopener">ETC利用照会サービス</a> で先に登録してください（ETCカード番号・車載器管理番号・車両番号・最近走った日が必要です）。パスワードは、ほかで使っていないものにしてください。暗号化して保存し、明細を読むためだけに使います。</p>`
+          : `<button class="primary" id="etc-sync" ${etc.busy ? "disabled" : ""}>${etc.busy ? "明細を取りに行っています…" : "今すぐ取りに行く"}</button>
+      <button class="ghost small" id="etc-edit">ログイン情報を入れ直す</button>`
+      }
+      ${registered ? `<button class="ghost small" id="etc-del">自動取り込みをやめる（ログイン情報を消す）</button>` : ""}
+    </details>`;
+}
+
+function bindEtc() {
+  $("#etc-id")?.addEventListener("input", (e) => (etc.id = e.target.value));
+  $("#etc-pw")?.addEventListener("input", (e) => (etc.pw = e.target.value));
+  const run = async (method, body, done) => {
+    if (etc.busy) return;
+    etc.busy = true;
+    openKeys.add("card:etc");
+    render();
+    try {
+      const before = etc.data?.status?.total ?? 0;
+      etc.data = await api("/api/etc", { method, body });
+      if (method !== "DELETE" && !etc.data.status?.error) {
+        const n = (etc.data.status?.total ?? 0) - (method === "PUT" ? 0 : before);
+        done = n ? `新しいETCの明細が${n}件ありました` : "新しいETCの明細はありませんでした";
+      }
+      if (etc.data.status?.error) toast(etc.data.status.error.message, true);
+      else {
+        Object.assign(etc, { id: "", pw: "", edit: false });
+        toast(done);
+      }
+      cardRev.data = null; // 確認待ちを読み直す
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      etc.busy = false;
+      if (state.setView === "card") render();
+    }
+  };
+  $("#etc-save")?.addEventListener("click", () => run("PUT", { loginId: etc.id, password: etc.pw }));
+  $("#etc-sync")?.addEventListener("click", () => run("POST", {}));
+  $("#etc-edit")?.addEventListener("click", () => {
+    etc.edit = true;
+    openKeys.add("card:etc");
+    render();
+  });
+  $("#etc-del")?.addEventListener("click", () => run("DELETE", {}, "自動取り込みをやめました"));
+  $("#etc-skel")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(etc.data.status.error.skeleton);
+      toast("コピーしました");
+    } catch {
+      toast("コピーできませんでした", true);
+    }
+  });
+}
+
 // 確認待ちの明細: 自動の突合の結果を見て、登録する・登録しない を決めて「反映」する（パパだけ）
 const cardRev = { data: null, loading: false, dec: new Map(), busy: false, msg: "" };
 
@@ -1262,7 +1351,7 @@ const shiftMonthStr = (m, n) => {
 function cardReviewForm(d) {
   if (!cardRev.data) {
     loadCardReview();
-    return `<section class="card"><p class="empty">読み込み中…</p></section>${cardAutoHtml()}`;
+    return `<section class="card"><p class="empty">読み込み中…</p></section>${etcHtml()}${cardAutoHtml()}`;
   }
   const { pending, done } = cardRev.data;
   const ix = treeIndex(d.tree);
@@ -1330,7 +1419,7 @@ function cardReviewForm(d) {
       <h2>💳 カード明細の確認（パパだけ）</h2>
       ${
         pending.length
-          ? `<p class="muted note">利用通知メールの明細です。すでに入力された支出（ママ・パパの手入力、マネーフォワードの取り込み）と、<b>同じ金額・3日以内</b>のものを自動で探しました。決め方を確かめて「反映」を押すと家計簿に入ります。</p>
+          ? `<p class="muted note">利用通知メールとETCの明細です。すでに入力された支出（ママ・パパの手入力、マネーフォワードの取り込み）と、<b>同じ金額・3日以内</b>のものを自動で探しました。決め方を確かめて「反映」を押すと家計簿に入ります。</p>
         ${pending.map(row).join("")}
         ${unchosen ? `<p class="note cr-need">登録する明細のうち${unchosen}件は、分類・費目を選んでください。</p>` : ""}
         <button class="primary" id="cr-apply" ${cardRev.busy || unchosen ? "disabled" : ""}>まとめて${pending.length}件を反映（登録 ${adds}件・登録しない ${pending.length - adds}件）</button>`
@@ -1339,6 +1428,7 @@ function cardReviewForm(d) {
       ${cardRev.msg ? `<p class="note">${esc(cardRev.msg)}</p>` : ""}
     </section>
     ${done.length ? `<details class="card" ${dk("card:done")}><summary><h2 style="display:inline">反映した明細（${done.length}件・戻せます）</h2></summary>${done.map(doneRow).join("")}</details>` : ""}
+    ${etcHtml()}
     ${cardAutoHtml()}`;
 }
 
@@ -1418,6 +1508,7 @@ function bindCardReview() {
     })
   );
   app.querySelectorAll("[data-crundo]").forEach((b) => b.addEventListener("click", () => send([{ id: b.dataset.crundo, action: "undo" }], () => "確認待ちに戻しました")));
+  bindEtc();
   bindCardAuto();
 }
 
@@ -2123,7 +2214,7 @@ function openAdd(categoryId, subId, edit) {
         .map((k) => `<button type="button" data-key="${k}" ${k === "⌫" ? 'aria-label="1文字消す"' : ""}>${k}</button>`)
         .join("")}</div>
       <button class="primary save-big" id="save" disabled>記録する</button>
-      ${rec?.src === "card" ? `<p class="muted" style="font-size:12px;margin:0;text-align:center">カードの利用通知メールから自動で記録した支出です</p>` : ""}
+      ${rec?.src === "card" ? `<p class="muted" style="font-size:12px;margin:0;text-align:center">カード・ETCの明細から自動で記録した支出です</p>` : ""}
       ${rec?.src === "mf" ? `<p class="muted" style="font-size:12px;margin:0;text-align:center">マネーフォワードから取り込んだ明細です（日付は同じ月の中でだけ変えられます）</p>` : ""}
     </div>`;
   document.body.append(bg);
@@ -2488,24 +2579,26 @@ const canAutoRefresh = () => document.visibilityState === "visible" && state.tok
 document.addEventListener("visibilitychange", () => canAutoRefresh() && refresh());
 setInterval(() => canAutoRefresh() && refresh(), 60_000);
 
-function openRecur() {
+const OPEN_VIEWS = ["recur", "card"]; // 通知から開ける設定の画面（毎月の支払い・カード明細）
+function openFromPush(view) {
   state.tab = "settings";
   state.draft = null;
   scrollTo(0, 0);
-  openSettings("recur");
+  openSettings(view);
 }
 
-// 通知から開いたとき（/?open=recur）は、毎月の支払いの画面にする
-if (new URLSearchParams(location.search).get("open") === "recur") {
+// 通知から開いたとき（/?open=recur・/?open=card）は、その画面にする
+const openView = new URLSearchParams(location.search).get("open");
+if (OPEN_VIEWS.includes(openView)) {
   state.tab = "settings";
-  state.setView = "recur";
+  state.setView = openView;
   history.replaceState(null, "", "/");
 }
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
   // アプリを開いたまま通知をタップしたとき
   navigator.serviceWorker.addEventListener("message", (e) => {
-    if (e.data?.open === "recur" && state.token && state.data) openRecur();
+    if (OPEN_VIEWS.includes(e.data?.open) && state.token && state.data) openFromPush(e.data.open);
   });
 }
 refresh();

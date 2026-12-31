@@ -299,6 +299,23 @@ select { border: 1.5px solid var(--line); background: var(--card); border-radius
 .frow.total { font-weight: 800; background: var(--bg); border-radius: 8px; padding-left: 6px; padding-right: 6px; border-top: 0; margin: 2px -6px; }
 .frow .strong { font-weight: 700; }
 .annual { margin-top: 10px; }
+/* 月次の収支: 桁がそろうように列の幅を決める。行をタップで内訳 */
+.mflow .frow { grid-template-columns: minmax(0, 1fr) 66px 76px 70px; gap: 6px; }
+.mflow .frow > span:nth-child(2), .mflow .frow > span:nth-child(4) { font-size: 11.5px; letter-spacing: -0.02em; }
+.mflow .frow > span:nth-child(2) { color: var(--muted); font-weight: 400; }
+.mflow .frow > span:first-child { font-weight: 600; }
+.mflow .dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; }
+.fsub summary { list-style: none; cursor: pointer; }
+.fsub summary::-webkit-details-marker { display: none; }
+.fsub summary > span:first-child::after { content: "›"; display: inline-block; color: var(--muted); margin-left: 4px; transition: transform 0.15s; }
+.fsub[open] summary > span:first-child::after { transform: rotate(90deg); }
+.mflow .frow.item { font-size: 12.5px; border-top-style: dashed; padding: 5px 0; }
+.mflow .frow.item > span:first-child { font-weight: 400; color: var(--muted); white-space: normal; overflow-wrap: anywhere; padding-left: 14px; }
+.mflow .frow.item .strong { font-weight: 600; }
+.fresult { display: flex; justify-content: space-between; align-items: baseline; margin-top: 10px; padding: 12px 14px; border-radius: 12px; background: var(--bg); font-weight: 700; }
+.fresult strong { font-size: 24px; }
+.fresult.save { background: var(--accent-soft); color: var(--accent); }
+.fresult.short { background: var(--over-soft); color: var(--over); }
 .sp-year { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 12px; }
 .sp-year > div { background: var(--special-soft); border-radius: 12px; padding: 8px 10px; display: grid; }
 .sp-year small { font-size: 11px; color: var(--muted); }

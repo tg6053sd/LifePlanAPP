@@ -549,9 +549,9 @@ async function openReceipt(id, { fromEntry = false } = {}) {
 }
 
 // ---------------- 月次レポート ----------------
-// 生活費の費目について、月ごとの推移・前月比・予算対比を見る（臨時費・投資は別に出す）
+// まず収支の流れ（支出合計 → 収入 → 収支 → 投資 → 貯蓄か赤字）、その下で生活費の推移・前月比・予算対比を見る
 function reportHtml(d) {
-  const seg = `<div class="seg" role="tablist">${[["month", "月次（生活費）"], ["year", "年間の累計"]]
+  const seg = `<div class="seg" role="tablist">${[["month", "月次"], ["year", "年間の累計"]]
     .map(([id, label]) => `<button role="tab" data-rview="${id}" aria-selected="${state.reportView === id}">${label}</button>`)
     .join("")}</div>`;
   if (!reportLoaded()) return `${seg}<section class="card"><p class="empty">レポートを読み込み中…</p></section>`;
@@ -635,7 +635,7 @@ function monthReportHtml() {
     !has ? `<span class="muted">—</span>` : v === 0 ? `<span class="muted">±0</span>` : `<span class="${v > 0 ? "up" : "down"}">${v > 0 ? "▲" : "▼"}${yen(Math.abs(v))}</span>`;
   const hmax = (arr) => Math.max(1, ...arr);
 
-  return `
+  return `${flowHtml()}
     <section class="card summary">
       <h2>${m}月の生活費${inProgress ? `（${day}日まで）` : ""}</h2>
       <div class="big num ${curBudget && curTotal > curBudget ? "over" : ""}">${yen(curTotal)}</div>
@@ -652,7 +652,7 @@ function monthReportHtml() {
       <p class="legend muted"><span class="lg-bar"></span>使った額 <span class="lg-bud"></span>予算</p>
     </section>
     <section class="card">
-      <h2>分類ごと（${inProgress ? "前月比は先月の同じ日まで" : "前月比は先月の合計"}と）</h2>
+      <h2>生活費の分類ごと（${inProgress ? "前月比は先月の同じ日まで" : "前月比は先月の合計"}と）</h2>
       <div class="rhead muted"><span>分類</span><span>使った／予算</span><span>前月比</span></div>
       ${rows
         .map(
@@ -670,35 +670,79 @@ function monthReportHtml() {
       </details>`
         )
         .join("")}
-      <p class="muted" style="font-size:12px;margin:10px 0 0">分類をタップすると、費目ごとの内訳と${r.months.length}か月の推移が出ます。臨時費・投資の費目はここに入りません。予算は「⚙️設定」で変えられます。</p>
+      <p class="muted" style="font-size:12px;margin:10px 0 0">分類をタップすると、費目ごとの内訳と${r.months.length}か月の推移が出ます。固定費・臨時費・投資の費目はここに入りません。予算は「⚙️設定」で変えられます。</p>
     </section>
-    ${payHtml()}
-    ${specialHtml()}`;
+    ${payHtml()}`;
 
-  // この月の臨時費（生活費とは別枠）: 費目ごとの予定と使った額
-  function specialHtml() {
-    const keys = new Set([...Object.keys(cur.specialPlan ?? {}), ...Object.keys(cur.special ?? {})]);
-    if (!keys.size) return "";
-    const list = [...keys]
-      .map((key) => {
+  // この月の収支: 支出合計（生活費・臨時費・固定費）→ 収入 → 収支 → 投資 → 貯蓄か赤字。
+  // 収入から下はパパの画面だけ（サーバーもママには収入を返さない）
+  function flowHtml() {
+    const sumOf = (o) => Object.values(o ?? {}).reduce((a, v) => a + v, 0);
+    // 内訳（費目ごと）。実績か予算があるものだけ、多い順
+    const bySub = (actual, plan) =>
+      [...new Set([...Object.keys(actual ?? {}), ...Object.keys(plan ?? {})])].map((key) => {
         const [cid, sid] = splitKey(key);
-        return { c: ix.cat(cid), name: ix.subName(cid, sid), plan: cur.specialPlan?.[key] ?? 0, s: cur.special?.[key] ?? 0 };
-      })
-      .sort((a, b) => b.s - a.s || b.plan - a.plan);
-    const plan = list.reduce((a, x) => a + x.plan, 0);
-    const spent = list.reduce((a, x) => a + x.s, 0);
-    return `<section class="card">
-      <h2>${m}月の臨時費（生活費とは別枠）</h2>
-      <div class="sp-total num"><span>使った <strong class="${spent > plan ? "over" : ""}">${yen(spent)}</strong></span><span class="muted">予定 ${yen(plan)}</span></div>
-      ${list
-        .map(
-          (x) => `<div class="prow">
-        <span class="nm">${x.c?.icon ?? "❓"} ${esc(x.name)}<span class="sub-name"> ${esc(x.c?.name ?? "")}</span></span>
-        <span class="amt num">${yen(x.s)}<small class="${x.s > x.plan ? "over" : ""}">予定 ${yen(x.plan)}</small></span>
-        <span class="dl num">${x.plan ? delta(x.s - x.plan) : `<span class="muted">予定なし</span>`}</span>
-      </div>`
-        )
-        .join("")}
+        const c = ix.cat(cid);
+        return { name: `${c?.icon ?? "❓"} ${ix.subName(cid, sid) || c?.name || "（費目なし）"}`, a: actual?.[key] ?? 0, p: plan?.[key] ?? 0 };
+      });
+    const byCat = [...new Set([...ids, ...Object.keys(cur.spent)])].map((id) => {
+      const c = living.find((x) => x.id === id) ?? ix.cat(id);
+      return { name: `${c?.icon ?? "❓"} ${c?.name ?? "削除された分類"}`, a: cur.spent[id] ?? 0, p: cur.budget?.[id] ?? 0 };
+    });
+    const kinds = [
+      { label: "生活費", cls: "s-living", a: curTotal, p: curBudget, items: byCat },
+      { label: "臨時費", cls: "s-special", a: sumOf(cur.special), p: sumOf(cur.specialPlan), items: bySub(cur.special, cur.specialPlan) },
+      { label: "固定費", cls: "s-fixed", a: sumOf(cur.fixed), p: sumOf(cur.fixedPlan), items: bySub(cur.fixed, cur.fixedPlan) },
+    ];
+    const spend = kinds.reduce((a, k) => a + k.a, 0);
+    const spendPlan = kinds.reduce((a, k) => a + k.p, 0);
+
+    // 差の色: 収入・収支は多いほど良い、支出は少ないほど良い。p が null の行は予算なし
+    const cells = (a, p, better) => {
+      const v = a - (p ?? 0);
+      const good = better === "more" ? v > 0 : v < 0;
+      const dif = p == null || a == null ? `<span class="muted">—</span>` : v ? `<span class="${good ? "good" : "bad"}">${v > 0 ? "+" : "−"}${yen(Math.abs(v))}</span>` : `<span class="muted">±0</span>`;
+      return `<span class="num">${p == null ? "—" : yen(p)}</span><span class="num strong">${a == null ? "—" : yen(a)}</span><span class="num">${dif}</span>`;
+    };
+    const row = ({ label, a, p, better = "less", cls = "", items = [] }) => {
+      const list = items.filter((x) => x.a || x.p).sort((x, y) => y.a - x.a || y.p - x.p);
+      if (!list.length) return `<div class="frow ${cls}"><span>${label}</span>${cells(a, p, better)}</div>`;
+      return `<details class="fsub"><summary class="frow ${cls}"><span>${label}</span>${cells(a, p, better)}</summary>
+        ${list.map((x) => `<div class="frow item"><span>${esc(x.name)}</span>${cells(x.a, p == null ? null : x.p, better)}</div>`).join("")}</details>`;
+    };
+
+    let rest = "";
+    let note = "";
+    const inc = r.income;
+    if (inc) {
+      const known = inc.actual != null || inc.plan > 0; // 実績も予定も無い月は、収支を出さない
+      const est = inc.actual == null && inc.plan > 0; // 実績が未入力なら予定の額で計算（年間の累計と同じ）
+      const income = known ? inc.actual ?? inc.plan : null;
+      const invest = sumOf(cur.invest);
+      const balance = known ? income - spend : null;
+      const saving = known ? balance - invest : null;
+      const short = known && saving < 0;
+      rest = `
+        ${row({ label: `収入${est ? `<sup>予</sup>` : ""}`, a: income, p: inc.plan || null, better: "more", items: inc.lines.map((l) => ({ name: `${l.icon ?? ""} ${l.name}`, a: (est ? l.plan : l.actual) ?? 0, p: l.plan })) })}
+        ${row({ label: "収支", a: balance, p: inc.plan ? inc.plan - spendPlan : null, better: "more", cls: "total" })}
+        ${row({ label: "投資に回した分", a: invest, p: null, items: bySub(cur.invest) })}
+      </div>
+      <div class="fresult ${known ? (short ? "short" : "save") : ""}"><span>${known ? (short ? "赤字" : "貯蓄") : "貯蓄・赤字"}</span><strong class="num">${known ? yen(Math.abs(saving)) : "—"}</strong></div>`;
+      note = `収支 = 収入 − 支出合計、${short ? "赤字" : "貯蓄"} = 収支 − 投資。${known ? "" : "<br>この月の収入がまだ入っていません。「⚙️設定」の「収入」で入れると、収支と貯蓄が出ます。"}${est ? "<br>収入の実績が未入力なので、予定の額で計算しています。" : ""}`;
+    }
+    const early = inProgress ? `${day}日までの支出で計算した途中の数字です。` : "";
+    return `
+    <section class="card summary">
+      <h2>${m}月の${inc ? "収支" : "支出"}${inProgress ? `（${day}日まで）` : ""}</h2>
+      <div class="sub"><span>支出合計</span></div>
+      <div class="big num ${spendPlan && spend > spendPlan ? "over" : ""}">${yen(spend)}</div>
+      <div class="sub num"><span>予算 ${yen(spendPlan)}</span><span>${spendPlan ? `${Math.round((spend / spendPlan) * 100)}%` : ""}</span></div>
+      <div class="stack">${kinds.map((k) => (k.a > 0 ? `<span class="${k.cls}" style="width:${(k.a / Math.max(spend, 1)) * 100}%" title="${k.label} ${yen(k.a)}"></span>` : "")).join("")}</div>
+      <div class="flow mflow">
+        <div class="frow head muted"><span></span><span>予算</span><span>実績</span><span>差</span></div>
+        ${kinds.map((k) => row({ ...k, cls: "", label: `<i class="dot ${k.cls}"></i>${k.label}` })).join("")}
+        ${rest || "</div>"}
+      <p class="muted note">${[early, note, "行をタップすると内訳が出ます。"].filter(Boolean).join("<br>")}</p>
     </section>`;
   }
 
@@ -710,7 +754,7 @@ function monthReportHtml() {
     if (!list.length) return "";
     const sum = list.reduce((a, x) => a + x.s, 0) || 1;
     return `<section class="card">
-      <h2>支払方法ごと</h2>
+      <h2>生活費の支払方法ごと</h2>
       ${list
         .map(
           (x) => `<div class="prow">

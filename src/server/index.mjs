@@ -204,7 +204,8 @@ async function route(event) {
     const n = Math.min(12, Math.max(2, Number(q.n) || 6));
     const months = Array.from({ length: n }, (_, i) => shiftMonth(month, i - n + 1));
     const day = /^\d{1,2}$/.test(q.d ?? "") && q.d >= 1 && q.d <= 31 ? Number(q.d) : 0;
-    const [raw, tree] = await Promise.all([budgetFor(month), loadTree()]); // 表示する費目は選んだ月の予算に合わせる
+    // 表示する費目は選んだ月の予算に合わせる。収入はパパにだけ返す
+    const [raw, tree, income] = await Promise.all([budgetFor(month), loadTree(), me.admin ? incomeFor(month.slice(0, 4)) : null]);
     const ix = treeIndex(tree);
     const current = normalizeBudget(raw, ix);
     const years = [...new Set(months.map((m) => m.slice(0, 4)))];
@@ -217,7 +218,14 @@ async function route(event) {
         return monthReport(m, normalizeBudget(mm.budget, ix), mm.expenses, day, ix, specials[m.slice(0, 4)]);
       })
     );
-    return json(200, { month, tree, categories: current.categories, months: rows });
+    const mi = Number(month.slice(5)) - 1;
+    return json(200, {
+      month,
+      tree,
+      categories: current.categories,
+      months: rows,
+      ...(income ? { income: { ...incomeOfMonth(income.lines, mi), lines: income.lines.map((l) => ({ id: l.id, name: l.name, icon: l.icon, plan: l.plan[mi] ?? 0, actual: l.actual[mi] ?? null })) } } : {}),
+    });
   }
 
   // 取り込み: マネーフォワードの明細（家計簿Excelの月別シートと同じ列）。パパだけ
@@ -699,6 +707,15 @@ async function incomeFor(year) {
   return { lines };
 }
 
+// ある月（0〜11）の収入の合計。実績がどの行も未入力なら actual は null
+function incomeOfMonth(lines, i) {
+  const entered = lines.filter((l) => l.actual[i] != null);
+  return {
+    plan: lines.reduce((a, l) => a + (l.plan[i] ?? 0), 0),
+    actual: entered.length ? entered.reduce((a, l) => a + l.actual[i], 0) : null,
+  };
+}
+
 // 12か月分の金額（0以上の整数）。allowNull なら未入力（null）も許す
 function twelve(arr, allowNull) {
   if (!Array.isArray(arr) || arr.length !== 12) throw new HttpError(400, "12か月分の金額が正しくありません");
@@ -758,9 +775,9 @@ async function yearReport(year, me) {
       count: expenses[i].length,
     };
     if (income) {
-      row.budget.income = income.lines.reduce((a, l) => a + (l.plan[i] ?? 0), 0);
-      const entered = income.lines.filter((l) => l.actual[i] != null);
-      row.actual.income = entered.length ? entered.reduce((a, l) => a + l.actual[i], 0) : null;
+      const x = incomeOfMonth(income.lines, i);
+      row.budget.income = x.plan;
+      row.actual.income = x.actual;
     }
     return row;
   });
@@ -1377,6 +1394,7 @@ function monthReport(month, budget, expenses, day, ix, special) {
     budget: budget ? Object.fromEntries(budget.categories.map((c) => [c.id, c.budget])) : null,
     ...all,
     fixed: k.fixed,
+    fixedPlan: Object.fromEntries(Object.entries(budget?.fixed ?? {}).filter(([, v]) => v > 0)),
     special: k.special,
     specialPlan,
     invest: k.invest,

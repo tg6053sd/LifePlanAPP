@@ -763,3 +763,21 @@ test("よく使う分類は人ごとに3つまで保存でき、知らない分�
   assert.deepEqual((await call("GET", "/api/month", { token: w, q: { m: "2026-12" } })).data.favorites, ["daily", "food", "medical"]);
   assert.deepEqual((await call("GET", "/api/month", { token: h, q: { m: "2026-12" } })).data.favorites, []); // パパの分は別
 });
+
+test("月次レポート: 収支に使う固定費の予算と収入を返す。収入はパパだけ", async () => {
+  const h = await login("husband");
+  const w = await login("wife");
+  const add = (body) => call("POST", "/api/expenses", { token: h, body });
+  await add({ amount: 103638, categoryId: "housing", subId: "ローン返済", date: "2032-04-27" });
+  const rep = async (token, m = "2032-04") => (await call("GET", "/api/report", { token, q: { m } })).data;
+  let r = await rep(h);
+  assert.equal(r.months.at(-1).fixed["housing/ローン返済"], 103638);
+  assert.ok(r.months.at(-1).fixedPlan["housing/ローン返済"] > 0);
+  assert.equal(r.income.actual, null); // 未入力
+  await add({ type: "income", amount: 400000, lineId: "salary", date: "2032-04-25" });
+  r = await rep(h);
+  assert.equal(r.income.actual, 400000);
+  assert.equal(r.income.lines.find((l) => l.id === "salary").actual, 400000);
+  assert.equal((await rep(h, "2032-05")).income.actual, null);
+  assert.equal((await rep(w)).income, undefined);
+});
